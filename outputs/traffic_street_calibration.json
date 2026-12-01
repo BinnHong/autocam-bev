@@ -1,0 +1,140 @@
+{
+  "coordinate_convention": {
+    "ego_frame": "ISO-8855 (+X forward, +Y left, +Z up, ground at Z=0)",
+    "camera_frame": "OpenCV (+X right, +Y down, +Z forward)"
+  },
+  "intrinsics": {
+    "width": 2048,
+    "height": 1365,
+    "fx": 1999.4226352129635,
+    "fy": 1999.4227935352694,
+    "cx": 1024.0,
+    "cy": 682.5,
+    "distortion_model": "pinhole",
+    "k1": 0.0,
+    "k2": 0.0,
+    "hfov_deg": 54.238,
+    "vfov_deg": 37.695,
+    "dfov_deg": 63.223,
+    "K": [
+      [
+        1999.4226352129635,
+        0.0,
+        1024.0
+      ],
+      [
+        0.0,
+        1999.4227935352694,
+        682.5
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ]
+  },
+  "extrinsics": {
+    "height_m": 2.063695401062918,
+    "lateral_offset_m": 0.0,
+    "longitudinal_offset_m": 1.5,
+    "pitch_down_deg": -1.5350119599351602,
+    "roll_deg": 1.0373553851605017,
+    "yaw_left_deg": 2.9456029684134726,
+    "t_cam_in_ego_m": [
+      1.5,
+      0.0,
+      2.063695401062918
+    ],
+    "R_ego_to_cam": [
+      [
+        0.051863737528476006,
+        -0.9984901717357579,
+        -0.01809778098756242
+      ],
+      [
+        0.02581769107956779,
+        0.019456699600802933,
+        -0.9994773052290702
+      ],
+      [
+        0.9983203892322832,
+        0.05136938570530644,
+        0.02678780796112484
+      ]
+    ],
+    "t_ego_to_cam": [
+      -0.040447298899237524,
+      2.023890181648639,
+      -1.5527624599423546
+    ],
+    "H_bev_to_pinhole": [
+      [
+        -725.144790901783,
+        1251.8344882681426,
+        1076.0821742144399
+      ],
+      [
+        -472.045251338176,
+        -47.632381848947716,
+        -1923.5728960118945
+      ],
+      [
+        -0.6429318166729412,
+        -0.03308257832766868,
+        1.0
+      ]
+    ],
+    "forward_vanishing_point_uv": [
+      1127.87,
+      734.21
+    ],
+    "horizon_line_uv": [
+      [
+        0.0,
+        754.63
+      ],
+      [
+        2048.0,
+        717.55
+      ]
+    ]
+  },
+  "diagnostics": {
+    "geocalib_hfov_deg": 67.188,
+    "geocalib_vfov_deg": 47.76,
+    "geocalib_vfov_uncertainty_deg": 21.937,
+    "geocalib_pitch_down_deg": -0.017,
+    "geocalib_pitch_uncertainty_deg": 1.233,
+    "geocalib_roll_deg": 0.025,
+    "geocalib_roll_uncertainty_deg": 0.64,
+    "moge_hfov_deg": 53.877,
+    "road_plane_inlier_ratio": 0.8651,
+    "road_plane_inlier_count": 7519,
+    "road_plane_rmse_m": 0.0148,
+    "road_height_raw_m": 1.9323,
+    "vanishing_point_uv": [
+      1325.13,
+      730.64
+    ],
+    "vp_inlier_segments": 4,
+    "vp_total_segments": 6,
+    "vp_confidence": 0.345,
+    "estimated_lane_width_m": null,
+    "left_lane_y_m": null,
+    "right_lane_y_m": null,
+    "lane_scale_factor_applied": 1.0,
+    "horizon_uv_left_right": [
+      [
+        0.0,
+        754.63
+      ],
+      [
+        2048.0,
+        717.55
+      ]
+    ],
+    "overall_confidence": 0.57,
+    "notes": []
+  }
+}
