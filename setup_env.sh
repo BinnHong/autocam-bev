@@ -4,8 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
-echo "=== [1/4] Cloning third-party SOTA dependencies (GeoCalib & MoGe-2) ==="
+echo "=== [1/4] Cloning third-party SOTA dependencies (AnyCalib, GeoCalib & MoGe-2) ==="
 mkdir -p third_party
+if [ ! -d "third_party/AnyCalib" ]; then
+  git clone --depth 1 https://github.com/javrtg/AnyCalib.git third_party/AnyCalib
+fi
 if [ ! -d "third_party/GeoCalib" ]; then
   git clone --depth 1 https://github.com/cvg/GeoCalib.git third_party/GeoCalib
 fi
@@ -32,11 +35,11 @@ else
   $PIP_CMD --index-url https://download.pytorch.org/whl/cpu torch torchvision
 fi
 
-echo "=== [4/4] Installing GeoCalib, MoGe-2, and autocam-bev ==="
+echo "=== [4/4] Installing AnyCalib, GeoCalib, MoGe-2, and autocam-bev ==="
 $PIP_CMD opencv-python-headless kornia scipy numpy pillow matplotlib huggingface-hub requests tqdm fastapi uvicorn python-multipart pytest \
   "utils3d_moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 
-$PIP_CMD --no-deps -e third_party/GeoCalib -e third_party/MoGe -e .
+$PIP_CMD --no-deps -e third_party/AnyCalib -e third_party/GeoCalib -e third_party/MoGe -e .
 
 echo ""
 echo "Setup complete! Quick commands:"

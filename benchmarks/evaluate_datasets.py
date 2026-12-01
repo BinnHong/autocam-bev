@@ -456,31 +456,43 @@ def get_hardware_specs() -> Dict[str, Any]:
 def profile_latency() -> Dict[str, Any]:
     sample_img = cv2.imread(str(ROOT_DIR / "samples" / "highway_dashcam.jpg"))
     presets = [
-        ("Fast", 512, 600),
-        ("Balanced (Default)", 640, 1200),
-        ("High-Precision", 800, 1800),
+        ("Fast", 512, 600, False),
+        ("Balanced (Default)", 640, 1200, True),
+        ("High-Precision", 800, 1800, True),
     ]
     results: Dict[str, Any] = {}
-    for label, inf_w, n_tok in presets:
+    for label, inf_w, n_tok, use_ac in presets:
         cal = AutoCameraCalibrator(
-            CalibratorConfig(moge_infer_width=inf_w, moge_num_tokens=n_tok)
+            CalibratorConfig(moge_infer_width=inf_w, moge_num_tokens=n_tok, use_anycalib=use_ac)
         )
         # Warmup run (loads weights & JIT caches)
         art = cal.calibrate(sample_img, return_artifacts=True)
         runs = []
-        for _ in range(3):
+        for _ in range(2):
             res = cal.calibrate(sample_img, return_artifacts=False)
             runs.append(res.diagnostics.timing_ms)
 
-        keys = ["geocalib_ms", "moge_forward_ms", "road_plane_ransac_ms", "lane_vp_bev_ms", "total_ms"]
+        keys = [
+            "geocalib_ms",
+            "anycalib_ms",
+            "moge_forward_ms",
+            "road_plane_ransac_ms",
+            "lane_vp_bev_ms",
+            "total_ms",
+        ]
         summary = {
-            k: round(float(np.mean([r[k] for r in runs])), 1)
+            k: round(float(np.mean([r.get(k, 0.0) for r in runs])), 1)
             for k in keys
         }
         summary["total_std_ms"] = round(float(np.std([r["total_ms"] for r in runs])), 1)
         summary["moge_infer_width"] = inf_w
         summary["moge_num_tokens"] = n_tok
+        summary["use_anycalib"] = use_ac
         results[label] = summary
+        del cal
+        import gc
+
+        gc.collect()
 
     # Profile Stage 4 per-frame projection & overlay rendering speed (post-calibration steady state!)
     cal_default = AutoCameraCalibrator(CalibratorConfig())
@@ -605,12 +617,15 @@ def main() -> None:
     per_scene: List[Dict[str, Any]] = []
     vis_pairs: List[Tuple[GroundTruthSample, CalibrationResult]] = []
 
+    import gc
+
     for idx, s in enumerate(samples, 1):
         bgr = cv2.imread(str(s.image_path))
         # Note: Cityscapes frames have a prominent shiny ego hood ornament in the bottom 20%;
         # AutoCameraCalibrator runs completely zero-shot with identical default config on all datasets!
         pred = calibrator.calibrate(bgr, camera_model="pinhole", return_artifacts=False)
         vis_pairs.append((s, pred))
+        gc.collect()
 
         # Construct GeoCalib-Only + Fixed Prior (h=1.50m, yaw=0, lat=0) baseline from Stage 1 diagnostics
         gc_hfov = pred.diagnostics.geocalib_hfov_deg or pred.intrinsics.hfov_deg
@@ -700,6 +715,8 @@ def main() -> None:
     surveyed_rows = [r for r in per_scene if r["dataset"] in ("Cityscapes", "nuScenes", "KITTI")]
     surveyed_summary = _agg(surveyed_rows)
     render_gt_vs_pred_panel(vis_pairs)
+    del calibrator
+    gc.collect()
 
     hw = get_hardware_specs()
     import sys

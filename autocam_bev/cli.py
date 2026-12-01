@@ -251,6 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         camera_model=args.camera_model,
         principal_point_xy=pp_xy,
         known_distortion=dist_tuple,
+        use_anycalib=(args.speed_preset != "fast"),
         moge_infer_width=inf_w,
         moge_num_tokens=n_tok,
         longitudinal_offset_m=args.longitudinal_offset,

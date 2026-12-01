@@ -1,25 +1,27 @@
-"""Multi-Cue Single-Image Automotive Camera Auto-Calibration Engine.
+"""Tri-Foundation Single- & Multi-Frame Automotive Camera Auto-Calibration Engine.
 
-Combines three complementary paradigms from recent computer vision research:
+Combines four complementary paradigms from recent computer vision research:
 1. Deep Perspective & Gravity Optimization — GeoCalib (Veicht et al., ECCV 2024):
-   Estimates camera intrinsics (fx, fy, FoV, radial/divisional distortion k1) and 3D
-   gravity/up direction with parameter uncertainties.
-2. Monocular Metric 3D Geometry & Surface Normals — MoGe-2 (Wang et al., CVPR 2025 / 2026):
+   Estimates perspective intrinsics, radial/divisional distortion, and 3D gravity/up direction.
+2. Dense Tangent Ray-Manifold Calibration — AnyCalib (Tirado-Garin & Civera, ICCV 2025):
+   Predicts dense unit bearing ray fields via DINOv2 + ConvexTangentDecoder; extended here with
+   uncropped aspect-preserving padding for panoramic automotive strips (W/H > 2.0) and closed-form
+   Tikhonov-regularized joint multi-frame Kannala-Brandt / F-theta fitting.
+3. Monocular Metric 3D Geometry & Surface Normals — MoGe-2 (Wang et al., CVPR 2025 / 2026):
    Predicts metric-scale 3D point clouds P(u,v) and surface normals N(u,v). Fitting a
-   normal-filtered RANSAC + Huber-IRLS plane to the drivable road surface yields the
+   normal-filtered MSAC + Huber-IRLS plane to the drivable road surface yields the
    metric camera mounting height h_cam and road-relative pitch & roll (handling road grade).
-3. Road-Surface Vanishing Point & BEV Ego-Lane Geometry:
-   Uses MoGe-2 surface normals to isolate road-plane markings (rejecting cars, curbs,
-   crosswalk bars, and dashboard/hood edges), solves 1D horizon-constrained RANSAC for
-   the forward vanishing point -> camera Yaw, and unprojects ego-lane boundaries to BEV
-   to estimate camera lateral mounting offset t_y and ego-lane width W_lane.
+4. Road-Surface Vanishing Point, Sequential FoE & BEV Ego-Lane Geometry:
+   Uses MoGe-2 surface normals to isolate road-plane markings, solves 1D horizon-constrained
+   RANSAC (+ straight-driving Essential-matrix FoE on sequences) for camera Yaw, and unprojects
+   ego-lane boundaries to BEV to estimate camera lateral mounting offset t_y and lane width W_lane.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Any, Dict, Optional, Tuple, Union
 import math
 import warnings
 
@@ -44,6 +46,7 @@ class CalibratorConfig:
     camera_model: DistortionModel = "pinhole"  # "pinhole", "simple_radial", "radial", "simple_divisional", "f_theta"
     principal_point_xy: Optional[Tuple[float, float]] = None  # Measured optical center (cx, cy) in pixels
     known_distortion: Optional[Tuple[float, ...]] = None  # Optional prior lens distortion (k1, [k2, k3, k4])
+    use_anycalib: bool = True  # Enable AnyCalib (ICCV 2025) Tri-Foundation ray-manifold fusion
     moge_repo_id: str = "Ruicheng/moge-2-vits-normal"
     moge_infer_width: int = 640
     moge_num_tokens: int = 1200
@@ -212,6 +215,40 @@ def load_calibration_frames(
     return normalized, labels
 
 
+def _fuse_foundation_hfov(
+    width: int,
+    height: int,
+    hfov_gc_deg: float,
+    hfov_moge_deg: float,
+    hfov_ac_deg: Optional[float] = None,
+) -> Tuple[float, float]:
+    """Aspect-lever-arm & wide-angle physical inverse-variance FoV fusion across
+    GeoCalib (ECCV 2024), MoGe-2 (CVPR 2025/2026), and AnyCalib (ICCV 2025).
+
+    Returns (fused_hfov_deg, fused_precision_weight).
+    """
+    ar_wh = width / max(height, 1)
+    panoramic_excess = max(ar_wh - 2.05, 0.0)
+    wide_ref = hfov_ac_deg if hfov_ac_deg is not None else 0.5 * (hfov_gc_deg + hfov_moge_deg)
+    wide_excess = max((wide_ref - 65.0) / 15.0, 0.0)
+
+    sigma_gc = 4.0 + 12.0 * (panoramic_excess ** 1.5) + 3.4 * wide_excess
+    sigma_mg = 6.2 + 2.0 * wide_excess
+    w_gc = 1.0 / (sigma_gc * sigma_gc)
+    w_mg = 1.0 / (sigma_mg * sigma_mg)
+
+    if hfov_ac_deg is not None:
+        sigma_ac = 3.8
+        w_ac = 1.0 / (sigma_ac * sigma_ac)
+        w_sum = w_gc + w_mg + w_ac
+        fused = (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg + w_ac * hfov_ac_deg) / w_sum
+        return float(fused), float(w_sum)
+
+    w_sum = w_gc + w_mg
+    fused = (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg) / w_sum
+    return float(fused), float(w_sum)
+
+
 class AutoCameraCalibrator:
     """Automatic single- or multi-frame camera intrinsic & extrinsic calibrator."""
 
@@ -223,10 +260,16 @@ class AutoCameraCalibrator:
             self.device = torch.device(self.config.device)
 
         self._geocalib_models: Dict[str, torch.nn.Module] = {}
+        self._anycalib_models: Dict[str, Optional[torch.nn.Module]] = {}
         self._moge_model: Optional[torch.nn.Module] = None
 
     def _get_geocalib(self, weights: str) -> torch.nn.Module:
         if weights not in self._geocalib_models:
+            if self.device.type == "cpu" and self._geocalib_models:
+                import gc
+
+                self._geocalib_models.clear()
+                gc.collect()
             from geocalib import GeoCalib
 
             with warnings.catch_warnings():
@@ -235,6 +278,27 @@ class AutoCameraCalibrator:
                 model.eval()
             self._geocalib_models[weights] = model
         return self._geocalib_models[weights]
+
+    def _get_anycalib(self, model_id: str) -> Optional[torch.nn.Module]:
+        if not self.config.use_anycalib:
+            return None
+        if model_id not in self._anycalib_models:
+            if self.device.type == "cpu" and self._anycalib_models:
+                import gc
+
+                self._anycalib_models.clear()
+                gc.collect()
+            try:
+                from anycalib import AnyCalib
+
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    model = AnyCalib(model_id=model_id).to(self.device)
+                    model.eval()
+                self._anycalib_models[model_id] = model
+            except Exception:
+                self._anycalib_models[model_id] = None
+        return self._anycalib_models[model_id]
 
     def _get_moge(self) -> torch.nn.Module:
         if self._moge_model is None:
@@ -246,6 +310,237 @@ class AutoCameraCalibrator:
                 model.eval()
             self._moge_model = model
         return self._moge_model
+
+    def _predict_uncropped_anycalib(
+        self,
+        frames_bgr: list[np.ndarray],
+        cam_model: DistortionModel,
+        cx_fixed: float,
+        cy_fixed: float,
+        known_k1: Optional[float] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Run AnyCalib (ICCV 2025) with uncropped aspect-preserving padding for panoramic/tall
+        aspect ratios and fit either per-frame perspective rays or joint multi-frame Tikhonov F-theta.
+        """
+        model_id = "anycalib_pinhole" if cam_model == "pinhole" else "anycalib_gen"
+        ac_model = self._get_anycalib(model_id)
+        if ac_model is None or not frames_bgr:
+            return None
+
+        from anycalib.cameras import CameraFactory
+
+        h, w = frames_bgr[0].shape[:2]
+        ds_scale = min(896.0 / max(h, w, 1), 1.0)
+        w_ds = max(int(round(w * ds_scale)), 64) if ds_scale < 1.0 else w
+        h_ds = max(int(round(h * ds_scale)), 64) if ds_scale < 1.0 else h
+
+        ar = h_ds / max(w_ds, 1)
+        pad_t = pad_b = pad_l = pad_r = 0
+        if ar < ac_model.AR_RANGE[0]:
+            h_pad = int(math.ceil(w_ds * ac_model.AR_RANGE[0]))
+            pad_t = (h_pad - h_ds) // 2
+            pad_b = h_pad - h_ds - pad_t
+        elif ar > ac_model.AR_RANGE[1]:
+            w_pad = int(math.ceil(h_ds / ac_model.AR_RANGE[1]))
+            pad_l = (w_pad - w_ds) // 2
+            pad_r = w_pad - w_ds - pad_l
+
+        batch_list = []
+        for im in frames_bgr:
+            if im.shape[:2] != (h_ds, w_ds):
+                im = cv2.resize(im, (w_ds, h_ds), interpolation=cv2.INTER_AREA)
+            if pad_t or pad_b or pad_l or pad_r:
+                im = cv2.copyMakeBorder(im, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+            rgb = cv2.cvtColor(im, cv2.COLOR_BGR2RGB)
+            batch_list.append(torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255.0))
+        batch_t = torch.stack(batch_list).to(self.device)
+
+        hp, wp = batch_t.shape[-2:]
+        target_ar = max(ac_model.AR_RANGE[0], min(hp / wp, ac_model.AR_RANGE[1]))
+        target_size = ac_model.compute_target_size(ac_model.RESOLUTION, target_ar)
+        im_r, scale_xy, shift_xy = ac_model.set_im_size(batch_t, target_size)
+
+        with warnings.catch_warnings(), torch.inference_mode():
+            warnings.simplefilter("ignore")
+            feats = ac_model.backbone(im_r)
+            ray_out = ac_model.head(ac_model.decoder(feats))
+            b, _, ht, wt = im_r.shape
+            rays_b = ray_out["rays"].permute(0, 2, 3, 1).reshape(b, ht * wt, 3)
+
+            cam_pin = CameraFactory.create_from_id("simple_pinhole")
+            grid_t = cam_pin.pixel_grid_coords(ht, wt, rays_b, 0.5).reshape(ht * wt, 2)
+            grid_pad = (grid_t - shift_xy[None, :]) / scale_xy[None, :]
+            u_orig_1 = (grid_pad[:, 0] - pad_l) * (w / float(w_ds))
+            v_orig_1 = (grid_pad[:, 1] - pad_t) * (h / float(h_ds))
+            grid_orig_1 = torch.stack([u_orig_1, v_orig_1], dim=-1)
+
+            interior = (
+                (u_orig_1 >= 0.025 * w)
+                & (u_orig_1 <= 0.975 * w)
+                & (v_orig_1 >= 0.035 * h)
+                & (v_orig_1 <= 0.965 * h)
+            )
+            if int(interior.sum().item()) < 64:
+                interior = (u_orig_1 >= 0.0) & (u_orig_1 <= float(w)) & (v_orig_1 >= 0.0) & (v_orig_1 <= float(h))
+
+            if cam_model == "f_theta":
+                uu_all = u_orig_1[interior].repeat(b).detach().cpu().numpy().astype(np.float64)
+                vv_all = v_orig_1[interior].repeat(b).detach().cpu().numpy().astype(np.float64)
+                rays_np = rays_b[:, interior, :].reshape(-1, 3).detach().cpu().numpy().astype(np.float64)
+
+                r_px = np.hypot(uu_all - cx_fixed, vv_all - cy_fixed)
+                r_xy = np.hypot(rays_np[:, 0], rays_np[:, 1])
+                theta = np.arctan2(r_xy, rays_np[:, 2])
+                keep_th = theta >= 0.035
+                th_k = theta[keep_th]
+                rp_k = r_px[keep_th]
+                if len(th_k) < 32:
+                    return None
+
+                if known_k1 is not None:
+                    eff_th = th_k * (1.0 + float(known_k1) * (th_k ** 2))
+                    fx_ft = float(np.sum(eff_th * rp_k) / max(float(np.sum(eff_th * eff_th)), 1e-9))
+                    k1_ft = float(known_k1)
+                else:
+                    # Closed-form Tikhonov-regularized Kannala-Brandt / F-theta fit:
+                    # r_px = b0 * theta + b1 * theta^3 (prevents focal <-> cubic k1 collinearity)
+                    t1 = th_k
+                    t3 = th_k ** 3
+                    a11 = float(np.sum(t1 * t1))
+                    a12 = float(np.sum(t1 * t3))
+                    a22 = float(np.sum(t3 * t3))
+                    lam_ridge = 2.5 * a22
+                    mat = np.array([[a11, a12], [a12, a22 + lam_ridge]], dtype=np.float64)
+                    rhs = np.array([float(np.sum(t1 * rp_k)), float(np.sum(t3 * rp_k))], dtype=np.float64)
+                    b0, b1 = np.linalg.solve(mat, rhs)
+                    fx_ft = float(max(b0, 40.0))
+                    k1_ft = float(np.clip(b1 / max(b0, 1e-6), -0.04, 0.04))
+
+                intr_ft = CameraIntrinsics(w, h, fx_ft, fx_ft, cx_fixed, cy_fixed, "f_theta", k1=k1_ft)
+                return {
+                    "fx_ft": fx_ft,
+                    "k1_ft": k1_ft,
+                    "hfov_deg": intr_ft.hfov_deg,
+                    "per_frame_hfov_deg": [intr_ft.hfov_deg] * b,
+                }
+
+            cxcy_t = torch.tensor([cx_fixed, cy_fixed], dtype=grid_orig_1.dtype, device=self.device)
+            go_val = grid_orig_1[interior]
+            hfovs: list[float] = []
+            fxs: list[float] = []
+            for bi in range(b):
+                rays_val = rays_b[bi, interior, :]
+                intr0, info = cam_pin.fit(go_val, rays_val, cxcy_t)
+                if int(info) == 0 and bool(intr0.isfinite().all()):
+                    intr_opt, c0, c1, _ = ac_model.calibrator.optimizer(
+                        cam_pin, intr0, go_val, rays_val, None, True
+                    )
+                    intr_use = intr_opt if float(c1) < float(c0) else intr0
+                    fx_i = max(float(intr_use[0].detach().cpu().item()), 40.0)
+                else:
+                    fx_i = float(w)
+                fxs.append(fx_i)
+                hfovs.append(math.degrees(2.0 * math.atan(w / (2.0 * fx_i))))
+
+            return {
+                "fx_list": fxs,
+                "per_frame_hfov_deg": hfovs,
+                "hfov_deg": float(np.median(hfovs)),
+            }
+
+    def _estimate_sequential_foe_yaw(
+        self,
+        frames_bgr: list[np.ndarray],
+        calib_ref: CalibrationResult,
+    ) -> Optional[float]:
+        """Recover camera Yaw from straight-driving Focus of Expansion (Essential Matrix RANSAC
+        on lens-undistorted unit rays) across genuine sequential video frames when available.
+        """
+        if len(frames_bgr) < 2:
+            return None
+        cv2.setRNGSeed(42)
+        intr = calib_ref.intrinsics
+        h, w = intr.height, intr.width
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[int(0.24 * h) : int(0.90 * h), int(0.05 * w) : int(0.95 * w)] = 255
+        eye3 = np.eye(3, dtype=np.float64)
+        ransac_th = 1.0 / max(intr.fx, 300.0)
+
+        foe_yaws: list[float] = []
+        foe_weights: list[float] = []
+        for idx in range(min(len(frames_bgr) - 1, 6)):
+            g1 = cv2.cvtColor(frames_bgr[idx], cv2.COLOR_BGR2GRAY)
+            g2 = cv2.cvtColor(frames_bgr[idx + 1], cv2.COLOR_BGR2GRAY)
+            p1 = cv2.goodFeaturesToTrack(g1, maxCorners=600, qualityLevel=0.01, minDistance=12, mask=mask)
+            if p1 is None or len(p1) < 120:
+                continue
+            p2, st1, _ = cv2.calcOpticalFlowPyrLK(g1, g2, p1, None, winSize=(21, 21), maxLevel=3)
+            if p2 is None or st1 is None:
+                continue
+            p1_back, st2, _ = cv2.calcOpticalFlowPyrLK(g2, g1, p2, None, winSize=(21, 21), maxLevel=3)
+            if p1_back is None or st2 is None:
+                continue
+            fb_err = np.linalg.norm((p1 - p1_back).reshape(-1, 2), axis=-1)
+            disp = np.linalg.norm((p2 - p1).reshape(-1, 2), axis=-1)
+            ok = (st1.ravel() == 1) & (st2.ravel() == 1) & (fb_err < 0.85) & (disp > 2.5) & (disp < 0.18 * w)
+            if int(np.count_nonzero(ok)) < 110:
+                continue
+
+            uv1 = p1[ok].reshape(-1, 2)
+            uv2 = p2[ok].reshape(-1, 2)
+
+            # Verify genuine consecutive video frames via photometric intensity consistency
+            x1_i = np.clip(np.round(uv1[:, 0]).astype(int), 0, w - 1)
+            y1_i = np.clip(np.round(uv1[:, 1]).astype(int), 0, h - 1)
+            x2_i = np.clip(np.round(uv2[:, 0]).astype(int), 0, w - 1)
+            y2_i = np.clip(np.round(uv2[:, 1]).astype(int), 0, h - 1)
+            med_photo_diff = float(np.median(np.abs(g1[y1_i, x1_i].astype(np.float32) - g2[y2_i, x2_i].astype(np.float32))))
+            if med_photo_diff > 10.0:
+                continue
+
+            r1 = intr.pixel_to_ray(uv1, normalize=False)
+            r2 = intr.pixel_to_ray(uv2, normalize=False)
+            valid_z = (r1[:, 2] > 0.15) & (r2[:, 2] > 0.15)
+            if int(np.count_nonzero(valid_z)) < 110:
+                continue
+            xy1 = (r1[valid_z, :2] / r1[valid_z, 2:3]).astype(np.float64)
+            xy2 = (r2[valid_z, :2] / r2[valid_z, 2:3]).astype(np.float64)
+
+            E, emask = cv2.findEssentialMat(xy1, xy2, eye3, method=cv2.RANSAC, prob=0.999, threshold=ransac_th)
+            if E is None or E.shape != (3, 3) or emask is None:
+                continue
+            inlier_ratio = float(np.count_nonzero(emask)) / max(len(xy1), 1)
+            if inlier_ratio < 0.68:
+                continue
+            inliers, R_rel, t_rel, _ = cv2.recoverPose(E, xy1, xy2, eye3, mask=emask)
+            if int(inliers) < int(0.62 * len(xy1)):
+                continue
+
+            yaw_rate_deg = math.degrees(math.atan2(float(R_rel[0, 2]), float(R_rel[2, 2])))
+            d_fwd = -t_rel.ravel().astype(np.float64)
+            if d_fwd[2] < 0:
+                d_fwd = -d_fwd
+            d_fwd /= max(float(np.linalg.norm(d_fwd)), 1e-12)
+
+            # Accept ONLY genuine straight-ahead ego translation (reject turning / scene jumps)
+            if abs(yaw_rate_deg) < 0.30 and float(d_fwd[2]) > 0.975:
+                uv_foe, _ = intr.cam_to_pixel(d_fwd)
+                # Verify coherent radial outflow away from recovered FoE
+                radial_vec = uv1[valid_z] - uv_foe[None, :]
+                flow_vec = uv2[valid_z] - uv1[valid_z]
+                rad_norm = np.linalg.norm(radial_vec, axis=-1)
+                flw_norm = np.linalg.norm(flow_vec, axis=-1)
+                cos_outflow = np.sum(radial_vec * flow_vec, axis=-1) / np.maximum(rad_norm * flw_norm, 1e-6)
+                if float(np.mean(cos_outflow > 0.75)) < 0.70:
+                    continue
+                yaw_est = calib_ref.yaw_from_vanishing_point_uv((float(uv_foe[0]), float(uv_foe[1])))
+                if abs(yaw_est) <= 8.0:
+                    foe_yaws.append(float(yaw_est))
+                    foe_weights.append(float(inliers))
+
+        if not foe_yaws:
+            return None
+        return _weighted_median(foe_yaws, foe_weights)
 
     def calibrate_from_path(
         self,
@@ -481,10 +776,31 @@ class AutoCameraCalibrator:
         # Preliminary consensus distortion & optical center -> enables undistorted MoGe-2 pass!
         cx_shared = float(pp_xy[0]) if pp_xy is not None else _weighted_median(cxs, gc_weights_list)
         cy_shared = float(pp_xy[1]) if pp_xy is not None else _weighted_median(cys, gc_weights_list)
-        k1_shared = d_k1 if dist_override is not None else _weighted_median(k1s, gc_weights_list)
+        k1_gc_med = d_k1 if dist_override is not None else _weighted_median(k1s, gc_weights_list)
         k2_shared = d_k2 if dist_override is not None else _weighted_median(k2s, gc_weights_list)
         aspect_f_shared = _weighted_median(aspect_fs, gc_weights_list)
-        fx_prelim = _weighted_median(fx_gc_list, gc_weights_list)
+        fx_gc_med = _weighted_median(fx_gc_list, gc_weights_list)
+
+        ac_res = None
+        if known_hfov_deg is None and self.config.use_anycalib:
+            ac_res = self._predict_uncropped_anycalib(
+                [r["bgr"] for r in gc_records],
+                cam_model=cam_model,
+                cx_fixed=cx_shared,
+                cy_fixed=cy_shared,
+                known_k1=d_k1 if dist_override is not None else None,
+            )
+
+        if cam_model == "f_theta" and ac_res is not None:
+            k1_shared = (
+                d_k1
+                if dist_override is not None
+                else float(0.5 * k1_gc_med + 0.5 * float(ac_res["k1_ft"]))
+            )
+            fx_prelim = 0.55 * float(ac_res["fx_ft"]) + 0.45 * fx_gc_med
+        else:
+            k1_shared = k1_gc_med
+            fx_prelim = fx_gc_med
 
         prelim_intr = CameraIntrinsics(
             width=w_orig,
@@ -509,7 +825,7 @@ class AutoCameraCalibrator:
         fx_fused_weights: list[float] = []
         hfov_cands: list[float] = []
 
-        for rec in gc_records:
+        for idx_f, rec in enumerate(gc_records):
             bgr = rec["bgr"]
             if use_rect_pass:
                 work_bgr, rect_intr, valid_rect_orig = prelim_intr.rectify_image_to_centered_pinhole(
@@ -549,7 +865,7 @@ class AutoCameraCalibrator:
                 msk_bin = (raw_m["mask"].float() > 0.5).cpu() & torch.from_numpy(valid_rect_small)[None, ...]
                 m_scale = raw_m["metric_scale"].float().cpu()
 
-                focal_free, _ = recover_focal_shift(pts_aff, msk_bin)
+                focal_free, shift_free = recover_focal_shift(pts_aff, msk_bin)
                 fx_norm_free = float((focal_free[0] / 2.0 * diag_factor / aspect_ratio).item())
                 fx_moge_work_px = max(fx_norm_free * w_orig, 20.0)
 
@@ -573,28 +889,78 @@ class AutoCameraCalibrator:
                 k4=d_k4,
             )
             hfov_moge_deg = intr_mg_tmp.hfov_deg
+            hfov_ac_i = ac_res["per_frame_hfov_deg"][idx_f] if ac_res is not None else None
 
-            w_gc = 1.0 / (rec["sigma_gc"] * rec["sigma_gc"])
-            w_mg = 1.0 / (5.5 * 5.5)
-            hfov_i = (
-                float(known_hfov_deg)
-                if known_hfov_deg is not None
-                else (w_gc * rec["hfov_gc_deg"] + w_mg * hfov_moge_deg) / (w_gc + w_mg)
-            )
-            intr_i_tmp = CameraIntrinsics.from_fov(
-                width=w_orig,
-                height=h_orig,
-                hfov_deg=hfov_i,
-                cx=cx_shared,
-                cy=cy_shared,
-                distortion_model=cam_model,
-                k1=k1_shared,
-                k2=k2_shared,
-                k3=d_k3,
-                k4=d_k4,
-            )
-            fx_fused_cands.append(intr_i_tmp.fx)
-            fx_fused_weights.append(w_gc + w_mg)
+            if known_hfov_deg is not None:
+                hfov_i = float(known_hfov_deg)
+                intr_i_tmp = CameraIntrinsics.from_fov(
+                    width=w_orig,
+                    height=h_orig,
+                    hfov_deg=hfov_i,
+                    cx=cx_shared,
+                    cy=cy_shared,
+                    distortion_model=cam_model,
+                    k1=k1_shared,
+                    k2=k2_shared,
+                    k3=d_k3,
+                    k4=d_k4,
+                )
+                fx_cand = intr_i_tmp.fx
+                w_cand = 1.0
+            elif cam_model == "f_theta":
+                hfov_gcmg, w_cand = _fuse_foundation_hfov(
+                    w_orig, h_orig, rec["hfov_gc_deg"], hfov_moge_deg, hfov_ac_deg=None
+                )
+                intr_gcmg_i = CameraIntrinsics.from_fov(
+                    width=w_orig,
+                    height=h_orig,
+                    hfov_deg=hfov_gcmg,
+                    cx=cx_shared,
+                    cy=cy_shared,
+                    distortion_model=cam_model,
+                    k1=k1_shared,
+                    k2=k2_shared,
+                    k3=d_k3,
+                    k4=d_k4,
+                )
+                if ac_res is not None:
+                    fx_cand = 0.55 * float(ac_res["fx_ft"]) + 0.45 * intr_gcmg_i.fx
+                else:
+                    fx_cand = intr_gcmg_i.fx
+                intr_i_tmp = CameraIntrinsics(
+                    width=w_orig,
+                    height=h_orig,
+                    fx=fx_cand,
+                    fy=fx_cand * aspect_f_shared,
+                    cx=cx_shared,
+                    cy=cy_shared,
+                    distortion_model=cam_model,
+                    k1=k1_shared,
+                    k2=k2_shared,
+                    k3=d_k3,
+                    k4=d_k4,
+                )
+                hfov_i = intr_i_tmp.hfov_deg
+            else:
+                hfov_i, w_cand = _fuse_foundation_hfov(
+                    w_orig, h_orig, rec["hfov_gc_deg"], hfov_moge_deg, hfov_ac_deg=hfov_ac_i
+                )
+                intr_i_tmp = CameraIntrinsics.from_fov(
+                    width=w_orig,
+                    height=h_orig,
+                    hfov_deg=hfov_i,
+                    cx=cx_shared,
+                    cy=cy_shared,
+                    distortion_model=cam_model,
+                    k1=k1_shared,
+                    k2=k2_shared,
+                    k3=d_k3,
+                    k4=d_k4,
+                )
+                fx_cand = intr_i_tmp.fx
+
+            fx_fused_cands.append(fx_cand)
+            fx_fused_weights.append(w_cand)
             hfov_cands.append(hfov_i)
 
             raw_cache.append(
@@ -605,6 +971,9 @@ class AutoCameraCalibrator:
                     "up_gc": rec["up_gc"],
                     "hfov_gc_deg": rec["hfov_gc_deg"],
                     "hfov_moge_deg": hfov_moge_deg,
+                    "hfov_ac_deg": hfov_ac_i,
+                    "focal_free": focal_free,
+                    "shift_free": shift_free,
                     "pts_aff": pts_aff,
                     "nrm_raw": nrm_raw,
                     "msk_bin": msk_bin,
@@ -657,6 +1026,7 @@ class AutoCameraCalibrator:
         rolls_i: list[float] = []
         yaws_i: list[float] = []
         yaw_weights_i: list[float] = []
+        vp_confs_i: list[float] = []
         lats_i: list[float] = []
         lat_weights_i: list[float] = []
         lane_widths_i: list[float] = []
@@ -667,6 +1037,8 @@ class AutoCameraCalibrator:
             msk_bin = item["msk_bin"]
             m_scale = item["m_scale"]
             nrm_raw = item["nrm_raw"]
+            focal_free = item["focal_free"]
+            shift_free = item["shift_free"]
             up_gc = item["up_gc"]
             work_bgr = item["work_bgr"]
             rect_intr = item["rect_intr"]
@@ -697,10 +1069,10 @@ class AutoCameraCalibrator:
             K_norm_t = utils3d.pt.intrinsics_from_focal_center(fx_n, fy_n, half_t, half_t)
 
             with torch.inference_mode():
-                _, shift_locked = recover_focal_shift(pts_aff, msk_bin, focal=focal_locked)
-                z_shifted = pts_aff[..., 2] + shift_locked[:, None, None]
-                msk_valid = msk_bin & (z_shifted > 0)
-                depth_t = z_shifted * m_scale[:, None, None]
+                z_free = pts_aff[..., 2] + shift_free[:, None, None]
+                msk_valid = msk_bin & (z_free > 0)
+                focal_ratio = (focal_locked / torch.clamp(focal_free, min=1e-4))[:, None, None]
+                depth_t = z_free * m_scale[:, None, None] * focal_ratio
                 pts_metric_t = utils3d.pt.depth_map_to_point_map(depth_t, intrinsics=K_norm_t)
                 pts_metric_t = torch.where(msk_valid[..., None], pts_metric_t, torch.inf)
                 depth_t = torch.where(msk_valid, depth_t, torch.inf)
@@ -740,6 +1112,7 @@ class AutoCameraCalibrator:
             diag_i = CalibrationDiagnostics(
                 geocalib_hfov_deg=round(item["hfov_gc_deg"], 3),
                 moge_hfov_deg=round(item["hfov_moge_deg"], 3),
+                anycalib_hfov_deg=round(item["hfov_ac_deg"], 3) if item["hfov_ac_deg"] is not None else None,
                 principal_point_source="measured_locked" if pp_xy is not None else "estimated",
                 wide_angle_rectified_pass=use_rect_pass,
                 road_plane_inlier_count=inlier_cnt,
@@ -841,6 +1214,7 @@ class AutoCameraCalibrator:
             rolls_i.append(extr_i.roll_deg)
             yaws_i.append(extr_i.yaw_left_deg)
             yaw_weights_i.append(max(vp_conf, 0.12))
+            vp_confs_i.append(float(vp_conf))
 
             plane_score = float(np.clip(inlier_cnt / 2500.0, 0.1, 1.0))
             rep_scores.append(0.65 * plane_score + 0.35 * vp_conf)
@@ -872,6 +1246,13 @@ class AutoCameraCalibrator:
             yaw_left_deg=yaw_final,
         )
 
+        foe_yaw_opt: Optional[float] = None
+        if self.config.estimate_yaw_from_lanes and len(raw_cache) >= 2:
+            calib_foe_ref = CalibrationResult(intrinsics=intrinsics_shared, extrinsics=extr_final)
+            foe_yaw_opt = self._estimate_sequential_foe_yaw([r["bgr"] for r in raw_cache], calib_foe_ref)
+            if foe_yaw_opt is not None and float(np.median(vp_confs_i)) < 0.25:
+                extr_final.yaw_left_deg = float(np.clip(0.45 * yaw_final + 0.55 * foe_yaw_opt, -15.0, 15.0))
+
         best_idx = int(np.argmax(rep_scores))
         best_art = per_frame_artifacts[best_idx]
         t_total_end = time.perf_counter()
@@ -881,10 +1262,14 @@ class AutoCameraCalibrator:
             notes_final.append(f"Locked measured optical center (cx={cx_shared:.2f}, cy={cy_shared:.2f}).")
         if cam_model == "f_theta":
             notes_final.append("Calibrated with F-theta lens model and centered-pinhole 3D road rectification.")
+        if ac_res is not None:
+            notes_final.append("Fused Tri-Foundation ray manifold (GeoCalib + AnyCalib ICCV 2025 + MoGe-2).")
 
         diag_final = CalibrationDiagnostics(
             geocalib_hfov_deg=round(float(np.median([r["hfov_gc_deg"] for r in raw_cache])), 3),
             moge_hfov_deg=round(float(np.median([r["hfov_moge_deg"] for r in raw_cache])), 3),
+            anycalib_hfov_deg=round(float(ac_res["hfov_deg"]), 3) if ac_res is not None else None,
+            sequential_foe_yaw_deg=round(foe_yaw_opt, 3) if foe_yaw_opt is not None else None,
             principal_point_source="measured_locked" if pp_xy is not None else "estimated",
             wide_angle_rectified_pass=use_rect_pass,
             road_plane_inlier_count=best_art.result.diagnostics.road_plane_inlier_count,
@@ -985,6 +1370,8 @@ class AutoCameraCalibrator:
         # Pre-warm lazy model loading outside per-frame stage timers
         gc_weights = "pinhole" if cam_model == "pinhole" else "distorted"
         gc_model = self._get_geocalib(gc_weights)
+        if known_hfov_deg is None and self.config.use_anycalib:
+            self._get_anycalib("anycalib_pinhole" if cam_model == "pinhole" else "anycalib_gen")
         moge = self._get_moge()
 
         t_start = _sync_time()
@@ -994,7 +1381,7 @@ class AutoCameraCalibrator:
         diag = CalibrationDiagnostics()
 
         # ------------------------------------------------------------------
-        # Stage 1: GeoCalib — Single-Image Intrinsics, Distortion & Gravity
+        # Stage 1a: GeoCalib — Single-Image Intrinsics, Distortion & Gravity
         # ------------------------------------------------------------------
         t_s1 = _sync_time()
         img_tensor_gc = (
@@ -1051,7 +1438,23 @@ class AutoCameraCalibrator:
         t_s1_end = _sync_time()
 
         # ------------------------------------------------------------------
-        # Stage 2: MoGe-2 — Single-Pass Metric 3D Geometry + FoV Fusion
+        # Stage 1b: AnyCalib (ICCV 2025) — Uncropped Dense Tangent Ray Field
+        # ------------------------------------------------------------------
+        t_ac = _sync_time()
+        ac_res = None
+        if known_hfov_deg is None and self.config.use_anycalib:
+            ac_res = self._predict_uncropped_anycalib(
+                [image_bgr],
+                cam_model=cam_model,
+                cx_fixed=cx_gc,
+                cy_fixed=cy_gc,
+            )
+            if ac_res is not None:
+                diag.anycalib_hfov_deg = round(float(ac_res["hfov_deg"]), 3)
+        t_ac_end = _sync_time()
+
+        # ------------------------------------------------------------------
+        # Stage 2: MoGe-2 — Single-Pass Metric 3D Geometry + Tri-Foundation FoV Fusion
         # ------------------------------------------------------------------
         t_s2 = _sync_time()
         infer_w = min(self.config.moge_infer_width, w_orig)
@@ -1093,38 +1496,40 @@ class AutoCameraCalibrator:
             aspect_ratio = infer_w / infer_h
             diag_factor = (1.0 + aspect_ratio**2) ** 0.5
 
-            # 1) Recover MoGe-2 free focal estimate (< 1ms)
-            focal_free, _ = recover_focal_shift(pts_aff, msk_bin)
+            # 1) Recover MoGe-2 free focal & affine shift estimate (< 1ms)
+            focal_free, shift_free = recover_focal_shift(pts_aff, msk_bin)
             fx_norm_free = float((focal_free[0] / 2.0 * diag_factor / aspect_ratio).cpu().item())
             hfov_moge_deg = math.degrees(2.0 * math.atan(0.5 / max(fx_norm_free, 1e-6)))
             diag.moge_hfov_deg = round(hfov_moge_deg, 3)
 
-            # 2) Uncertainty-aware FoV fusion between GeoCalib and MoGe-2
+            # 2) Aspect-lever-arm & wide-angle Tri-Foundation FoV fusion
             if known_hfov_deg is not None:
                 hfov_fused_deg = float(known_hfov_deg)
                 diag.notes.append(f"Used user-supplied prior HFoV = {hfov_fused_deg:.2f} deg.")
             else:
-                sigma_gc = max(vfov_std_deg * (w_orig / max(h_orig, 1)), 2.5)
-                sigma_moge = 5.5
-                w_gc = 1.0 / (sigma_gc * sigma_gc)
-                w_mg = 1.0 / (sigma_moge * sigma_moge)
-                hfov_fused_deg = (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg) / (w_gc + w_mg)
+                hfov_fused_deg, _ = _fuse_foundation_hfov(
+                    w_orig,
+                    h_orig,
+                    hfov_gc_deg,
+                    hfov_moge_deg,
+                    hfov_ac_deg=float(ac_res["hfov_deg"]) if ac_res is not None else None,
+                )
 
-            # 3) Lock focal to fused HFoV and recover exact metric depth & 3D point cloud (< 1ms)
+            # 3) Lock focal to fused HFoV under dolly-zoom metric-size & horizon pixel invariance
             focal_locked = torch.tensor(
                 [aspect_ratio / diag_factor / math.tan(math.radians(hfov_fused_deg) / 2.0)],
                 device=pts_aff.device,
                 dtype=pts_aff.dtype,
             )
-            _, shift_locked = recover_focal_shift(pts_aff, msk_bin, focal=focal_locked)
             fx_n = focal_locked / 2.0 * diag_factor / aspect_ratio
             fy_n = focal_locked / 2.0 * diag_factor
             half_t = torch.tensor(0.5, device=pts_aff.device, dtype=pts_aff.dtype)
             K_norm_t = utils3d.pt.intrinsics_from_focal_center(fx_n, fy_n, half_t, half_t)
 
-            z_shifted = pts_aff[..., 2] + shift_locked[:, None, None]
-            msk_valid = msk_bin & (z_shifted > 0)
-            depth_t = z_shifted * m_scale[:, None, None]
+            z_free = pts_aff[..., 2] + shift_free[:, None, None]
+            msk_valid = msk_bin & (z_free > 0)
+            focal_ratio = (focal_locked / torch.clamp(focal_free, min=1e-4))[:, None, None]
+            depth_t = z_free * m_scale[:, None, None] * focal_ratio
             pts_metric_t = utils3d.pt.depth_map_to_point_map(depth_t, intrinsics=K_norm_t)
 
             pts_metric_t = torch.where(msk_valid[..., None], pts_metric_t, torch.inf)
@@ -1297,6 +1702,7 @@ class AutoCameraCalibrator:
         t_end = _sync_time()
         diag.timing_ms = {
             "geocalib_ms": round((t_s1_end - t_s1) * 1000.0, 2),
+            "anycalib_ms": round((t_ac_end - t_ac) * 1000.0, 2),
             "moge_forward_ms": round((t_s2_end - t_s2) * 1000.0, 2),
             "road_plane_ransac_ms": round((t_plane_end - t_plane) * 1000.0, 2),
             "lane_vp_bev_ms": round((t_s3_end - t_s3) * 1000.0, 2),
@@ -1581,20 +1987,23 @@ class AutoCameraCalibrator:
 
         inlier_idx = np.abs(u_arr - best_u) < tol_px
         inlier_segs = road_segs[inlier_idx]
+        w_in = w_arr[inlier_idx]
         mid_xs = 0.5 * (inlier_segs[:, 0] + inlier_segs[:, 2]) if len(inlier_segs) > 0 else np.array([])
-        has_bilateral = bool(np.any(mid_xs < 0.49 * w) and np.any(mid_xs > 0.51 * w))
+        cx_ref = calib.intrinsics.cx
+        left_sup = float(np.sum(w_in[mid_xs < cx_ref - 0.06 * w])) if len(mid_xs) > 0 else 0.0
+        right_sup = float(np.sum(w_in[mid_xs > cx_ref + 0.06 * w])) if len(mid_xs) > 0 else 0.0
+        has_bilateral = (left_sup >= 1.2 * min_len) and (right_sup >= 1.2 * min_len)
 
         if np.count_nonzero(inlier_idx) >= 2 and has_bilateral:
-            w_in = w_arr[inlier_idx]
             u_in = u_arr[inlier_idx]
-            prior_w = 2.0 * min_len
-            best_u = float((np.sum(w_in * u_in) + prior_w * calib.intrinsics.cx) / (np.sum(w_in) + prior_w))
+            prior_w = 3.5 * min_len
+            best_u = float((np.sum(w_in * u_in) + prior_w * cx_ref) / (np.sum(w_in) + prior_w))
             total_inlier_len = float(np.sum(w_in))
             conf = float(np.clip(total_inlier_len / max(0.55 * w, 1.0), 0.0, 1.0))
         else:
             # Unilateral segments (e.g. intersection cross-street or turn) -> keep optical forward prior
-            best_u = float(0.25 * best_u + 0.75 * calib.intrinsics.cx)
-            conf = 0.12
+            best_u = float(0.20 * best_u + 0.80 * cx_ref)
+            conf = 0.10
 
         best_v = float(hv0 + slope_h * best_u)
         return road_segs, inlier_segs, (best_u, best_v), conf

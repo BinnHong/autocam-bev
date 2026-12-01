@@ -580,6 +580,8 @@ class CalibrationDiagnostics:
     geocalib_roll_deg: Optional[float] = None
     geocalib_roll_uncertainty_deg: Optional[float] = None
     moge_hfov_deg: Optional[float] = None
+    anycalib_hfov_deg: Optional[float] = None
+    sequential_foe_yaw_deg: Optional[float] = None
     principal_point_source: str = "estimated"
     wide_angle_rectified_pass: bool = False
     road_plane_inlier_ratio: Optional[float] = None
