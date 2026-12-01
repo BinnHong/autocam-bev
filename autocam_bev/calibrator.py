@@ -128,6 +128,19 @@ class AutoCameraCalibrator:
             if longitudinal_offset_m is None
             else float(longitudinal_offset_m)
         )
+        def _sync_time() -> float:
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            import time
+
+            return time.perf_counter()
+
+        # Pre-warm lazy model loading outside per-frame stage timers
+        gc_weights = "pinhole" if cam_model == "pinhole" else "distorted"
+        gc_model = self._get_geocalib(gc_weights)
+        moge = self._get_moge()
+
+        t_start = _sync_time()
         h_orig, w_orig = image_bgr.shape[:2]
         rgb_orig = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
 
@@ -136,9 +149,7 @@ class AutoCameraCalibrator:
         # ------------------------------------------------------------------
         # Stage 1: GeoCalib — Single-Image Intrinsics, Distortion & Gravity
         # ------------------------------------------------------------------
-        gc_weights = "pinhole" if cam_model == "pinhole" else "distorted"
-        gc_model = self._get_geocalib(gc_weights)
-
+        t_s1 = _sync_time()
         img_tensor_gc = (
             torch.from_numpy(rgb_orig).permute(2, 0, 1).float().div(255.0).to(self.device)
         )
@@ -190,11 +201,12 @@ class AutoCameraCalibrator:
         diag.geocalib_pitch_uncertainty_deg = round(pitch_std_deg, 3)
         diag.geocalib_roll_deg = round(roll_gc_deg, 3)
         diag.geocalib_roll_uncertainty_deg = round(roll_std_deg, 3)
+        t_s1_end = _sync_time()
 
         # ------------------------------------------------------------------
-        # Stage 2: MoGe-2 — Metric 3D Geometry, FoV Cross-Check & Road Plane
+        # Stage 2: MoGe-2 — Single-Pass Metric 3D Geometry + FoV Fusion
         # ------------------------------------------------------------------
-        moge = self._get_moge()
+        t_s2 = _sync_time()
         infer_w = min(self.config.moge_infer_width, w_orig)
         infer_h = max(int(round(h_orig * infer_w / w_orig)), 64)
         rgb_small = (
@@ -202,52 +214,86 @@ class AutoCameraCalibrator:
             if (infer_w != w_orig or infer_h != h_orig)
             else rgb_orig
         )
-        t_moge = torch.from_numpy(rgb_small).permute(2, 0, 1).float().div(255.0).to(self.device)
+        t_moge = (
+            torch.from_numpy(rgb_small)
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+            .float()
+            .div(255.0)
+            .to(self.device)
+        )
         use_fp16 = self.device.type == "cuda"
 
-        with warnings.catch_warnings(), torch.no_grad():
+        from moge.utils.geometry_torch import recover_focal_shift
+        try:
+            import utils3d_moge as utils3d
+        except ImportError:
+            import utils3d
+
+        with warnings.catch_warnings(), torch.inference_mode():
             warnings.simplefilter("ignore")
-            moge_free = moge.infer(
-                t_moge,
-                num_tokens=self.config.moge_num_tokens,
-                fov_x=known_hfov_deg,
-                use_fp16=use_fp16,
+            with torch.autocast(
+                device_type=self.device.type,
+                dtype=torch.float16,
+                enabled=use_fp16 and moge.dtype != torch.float16,
+            ):
+                raw_moge = moge.forward(t_moge, num_tokens=self.config.moge_num_tokens)
+
+            pts_aff = raw_moge["points"].float()
+            nrm_raw = raw_moge["normal"].float()
+            msk_bin = raw_moge["mask"].float() > 0.5
+            m_scale = raw_moge["metric_scale"].float()
+            aspect_ratio = infer_w / infer_h
+            diag_factor = (1.0 + aspect_ratio**2) ** 0.5
+
+            # 1) Recover MoGe-2 free focal estimate (< 1ms)
+            focal_free, _ = recover_focal_shift(pts_aff, msk_bin)
+            fx_norm_free = float((focal_free[0] / 2.0 * diag_factor / aspect_ratio).cpu().item())
+            hfov_moge_deg = math.degrees(2.0 * math.atan(0.5 / max(fx_norm_free, 1e-6)))
+            diag.moge_hfov_deg = round(hfov_moge_deg, 3)
+
+            # 2) Uncertainty-aware FoV fusion between GeoCalib and MoGe-2
+            if known_hfov_deg is not None:
+                hfov_fused_deg = float(known_hfov_deg)
+                diag.notes.append(f"Used user-supplied prior HFoV = {hfov_fused_deg:.2f} deg.")
+            else:
+                sigma_gc = max(vfov_std_deg * (w_orig / max(h_orig, 1)), 2.5)
+                sigma_moge = 5.5
+                w_gc = 1.0 / (sigma_gc * sigma_gc)
+                w_mg = 1.0 / (sigma_moge * sigma_moge)
+                hfov_fused_deg = (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg) / (w_gc + w_mg)
+
+            # 3) Lock focal to fused HFoV and recover exact metric depth & 3D point cloud (< 1ms)
+            focal_locked = torch.tensor(
+                [aspect_ratio / diag_factor / math.tan(math.radians(hfov_fused_deg) / 2.0)],
+                device=pts_aff.device,
+                dtype=pts_aff.dtype,
             )
+            _, shift_locked = recover_focal_shift(pts_aff, msk_bin, focal=focal_locked)
+            fx_n = focal_locked / 2.0 * diag_factor / aspect_ratio
+            fy_n = focal_locked / 2.0 * diag_factor
+            half_t = torch.tensor(0.5, device=pts_aff.device, dtype=pts_aff.dtype)
+            K_norm_t = utils3d.pt.intrinsics_from_focal_center(fx_n, fy_n, half_t, half_t)
 
-        K_moge_norm = moge_free["intrinsics"].cpu().numpy()
-        hfov_moge_deg = math.degrees(2.0 * math.atan(0.5 / max(float(K_moge_norm[0, 0]), 1e-6)))
-        diag.moge_hfov_deg = round(hfov_moge_deg, 3)
+            z_shifted = pts_aff[..., 2] + shift_locked[:, None, None]
+            msk_valid = msk_bin & (z_shifted > 0)
+            depth_t = z_shifted * m_scale[:, None, None]
+            pts_metric_t = utils3d.pt.depth_map_to_point_map(depth_t, intrinsics=K_norm_t)
 
-        # Uncertainty-aware FoV fusion between GeoCalib and MoGe-2
-        if known_hfov_deg is not None:
-            hfov_fused_deg = float(known_hfov_deg)
-            diag.notes.append(f"Used user-supplied prior HFoV = {hfov_fused_deg:.2f} deg.")
-        else:
-            # GeoCalib excels on structured vanishing cues; MoGe-2 excels on 3D object/road perspective
-            sigma_gc = max(vfov_std_deg * (w_orig / max(h_orig, 1)), 2.5)
-            sigma_moge = 5.5
-            w_gc = 1.0 / (sigma_gc * sigma_gc)
-            w_mg = 1.0 / (sigma_moge * sigma_moge)
-            hfov_fused_deg = (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg) / (w_gc + w_mg)
+            pts_metric_t = torch.where(msk_valid[..., None], pts_metric_t, torch.inf)
+            depth_t = torch.where(msk_valid, depth_t, torch.inf)
+            nrm_masked_t = torch.where(msk_valid[..., None], nrm_raw, torch.zeros_like(nrm_raw))
 
-        # Recompute MoGe-2 metric point cloud locked to fused HFoV so 3D plane matches intrinsics!
-        if abs(hfov_fused_deg - hfov_moge_deg) > 1.0:
-            with warnings.catch_warnings(), torch.no_grad():
-                warnings.simplefilter("ignore")
-                moge_locked = moge.infer(
-                    t_moge,
-                    num_tokens=self.config.moge_num_tokens,
-                    fov_x=hfov_fused_deg,
-                    use_fp16=use_fp16,
-                )
-        else:
-            moge_locked = moge_free
+        pts_small = pts_metric_t[0].cpu().numpy().astype(np.float64)
+        nrm_small = nrm_masked_t[0].cpu().numpy().astype(np.float64)
+        dep_small = depth_t[0].cpu().numpy().astype(np.float64)
+        msk_small = msk_valid[0].cpu().numpy().astype(bool)
+        t_s2_end = _sync_time()
 
-        pts_small = moge_locked["points"].cpu().numpy().astype(np.float64)  # (h, w, 3)
-        nrm_small = moge_locked["normal"].cpu().numpy().astype(np.float64)  # (h, w, 3)
-        dep_small = moge_locked["depth"].cpu().numpy().astype(np.float64)   # (h, w)
-        msk_small = moge_locked["mask"].cpu().numpy().astype(bool)          # (h, w)
-
+        # ------------------------------------------------------------------
+        # Stage 2b: 3D Road-Plane MSAC + Huber IRLS Solver
+        # ------------------------------------------------------------------
+        t_plane = _sync_time()
         fx_fused = (w_orig / 2.0) / math.tan(math.radians(hfov_fused_deg) / 2.0)
         aspect_f = fy_gc / max(fx_gc, 1e-6)
         fy_fused = fx_fused * aspect_f
@@ -264,7 +310,6 @@ class AutoCameraCalibrator:
             k2=k2_gc,
         )
 
-        # Fit 3D Road Plane in Camera Frame: n_road^T P + h_cam = 0 (with n_road pointing UP, n_y < 0)
         up_road, h_road_m, inlier_mask_small, plane_stats = self._fit_road_plane_ransac(
             pts_small=pts_small,
             nrm_small=nrm_small,
@@ -280,15 +325,11 @@ class AutoCameraCalibrator:
         )
         diag.road_height_raw_m = round(float(h_road_m), 4)
 
-        # Fuse GeoCalib gravity vector and MoGe-2 road surface normal:
-        # Blending favors the road normal when road plane has strong RANSAC support (handles slopes!),
-        # and falls back smoothly to GeoCalib gravity when road visibility is occluded.
         inlier_strength = min(plane_stats["inlier_count"] / 2500.0, 1.0)
         w_road_up = 0.65 * inlier_strength
         up_fused = (1.0 - w_road_up) * up_gc + w_road_up * up_road
         up_fused /= max(np.linalg.norm(up_fused), 1e-12)
 
-        # Re-evaluate perpendicular camera height under fused road normal over RANSAC road inliers
         if plane_stats["inlier_count"] >= 80:
             inlier_pts = pts_small[inlier_mask_small]
             heights = -(inlier_pts @ up_fused)
@@ -306,7 +347,6 @@ class AutoCameraCalibrator:
                     f"Clamped raw road height {h_est:.2f}m to plausible automotive bounds [{height_final_m:.2f}m]."
                 )
 
-        # Initial extrinsics with yaw = 0, lateral_offset = 0
         extrinsics = CameraExtrinsics.from_up_and_yaw(
             up_in_cam=up_fused,
             height_m=height_final_m,
@@ -316,7 +356,6 @@ class AutoCameraCalibrator:
         )
         calib = CalibrationResult(intrinsics=intrinsics, extrinsics=extrinsics, diagnostics=diag)
 
-        # Upsample road normal compatibility & depth to original image resolution for lane analysis
         cos_up_small = np.sum(nrm_small * up_fused[None, None, :], axis=-1)
         flat_surface_small = (
             msk_small
@@ -347,10 +386,12 @@ class AutoCameraCalibrator:
             interpolation=cv2.INTER_LINEAR,
         )
         depth_orig = np.where(depth_orig > 0.05, depth_orig, np.inf)
+        t_plane_end = _sync_time()
 
         # ------------------------------------------------------------------
         # Stage 3: Road Lane Markings -> Forward Vanishing Point (Yaw) & Lateral Offset (t_y)
         # ------------------------------------------------------------------
+        t_s3 = _sync_time()
         all_road_segs, vp_inlier_segs, vp_uv, vp_conf = self._estimate_road_vanishing_point(
             image_bgr=image_bgr,
             calib=calib,
@@ -362,7 +403,6 @@ class AutoCameraCalibrator:
 
         if self.config.estimate_yaw_from_lanes and vp_uv is not None and vp_conf > 0.15:
             raw_yaw_deg = calib.yaw_from_vanishing_point_uv(vp_uv)
-            # Soft shrinkage prior toward 0 deg when lane evidence is weak or road curves
             shrink = min(vp_conf, 0.88)
             yaw_est_deg = float(np.clip(shrink * raw_yaw_deg, -15.0, 15.0))
             calib.extrinsics.yaw_left_deg = yaw_est_deg
@@ -370,7 +410,6 @@ class AutoCameraCalibrator:
         else:
             diag.vanishing_point_uv = tuple(round(v, 2) for v in calib.forward_vanishing_point_uv())
 
-        # Estimate ego-lane lateral offset t_y (and lane width W_lane) in BEV coordinates
         if len(vp_inlier_segs) >= 2:
             lat_offset_m, lane_w_m, y_left_m, y_right_m = self._estimate_ego_lane_lateral_offset(
                 calib=calib,
@@ -391,11 +430,11 @@ class AutoCameraCalibrator:
                 ):
                     target_w = float(self.config.lane_width_scale_prior_m)
                     scale_ratio = float(np.clip(target_w / lane_w_m, 0.78, 1.28))
-                    # Blend 50% with MoGe-2 metric scale
                     applied = 0.5 * 1.0 + 0.5 * scale_ratio
                     calib.extrinsics.height_m *= applied
                     calib.extrinsics.lateral_offset_m *= applied
                     diag.lane_scale_factor_applied = round(applied, 4)
+        t_s3_end = _sync_time()
 
         h_lr = calib.horizon_segment_uv()
         diag.horizon_uv_left_right = (
@@ -403,11 +442,19 @@ class AutoCameraCalibrator:
             (round(h_lr[1][0], 2), round(h_lr[1][1], 2)),
         )
 
-        # Overall calibration confidence score in [0, 1]
         fov_score = float(np.clip(1.0 - vfov_std_deg / 18.0, 0.25, 1.0))
         plane_score = float(np.clip(plane_stats["inlier_count"] / 1500.0, 0.2, 1.0))
         vp_score = max(float(vp_conf), 0.35)
         diag.overall_confidence = round(0.40 * fov_score + 0.40 * plane_score + 0.20 * vp_score, 3)
+
+        t_end = _sync_time()
+        diag.timing_ms = {
+            "geocalib_ms": round((t_s1_end - t_s1) * 1000.0, 2),
+            "moge_forward_ms": round((t_s2_end - t_s2) * 1000.0, 2),
+            "road_plane_ransac_ms": round((t_plane_end - t_plane) * 1000.0, 2),
+            "lane_vp_bev_ms": round((t_s3_end - t_s3) * 1000.0, 2),
+            "total_ms": round((t_end - t_start) * 1000.0, 2),
+        }
 
         if return_artifacts:
             return CalibrationArtifacts(
@@ -655,7 +702,7 @@ class AutoCameraCalibrator:
             if abs(denom) < 1e-5:
                 continue
             u_int = (hv0 - y1 + m_seg * x1) / denom
-            if not (0.15 * w <= u_int <= 0.85 * w):
+            if not (0.34 * w <= u_int <= 0.66 * w):
                 continue
 
             kept_segs.append([x1, y1, x2, y2])
@@ -670,7 +717,7 @@ class AutoCameraCalibrator:
         w_arr = np.asarray(weights, dtype=np.float64)
 
         # 1D Horizon-Constrained RANSAC / Huber Mode Search over u_vp
-        tol_px = max(0.028 * w, 24.0)
+        tol_px = max(0.026 * w, 22.0)
         candidates = np.concatenate([u_arr, [calib.intrinsics.cx]])
         best_u = calib.intrinsics.cx
         best_score = -1.0
@@ -678,8 +725,8 @@ class AutoCameraCalibrator:
         for u_cand in candidates:
             diff = np.abs(u_arr - u_cand)
             score = float(np.sum(w_arr * np.maximum(0.0, 1.0 - (diff / tol_px) ** 2)))
-            # Gentle zero-yaw prior so single noisy curb doesn't overpower optical center
-            prior_penalty = 0.15 * min_len * ((u_cand - calib.intrinsics.cx) / (0.25 * w)) ** 2
+            # Zero-yaw mounting prior so unilateral curves/intersections don't spoof camera yaw
+            prior_penalty = 0.35 * min_len * ((u_cand - calib.intrinsics.cx) / (0.15 * w)) ** 2
             score -= prior_penalty
             if score > best_score:
                 best_score = score
@@ -687,17 +734,22 @@ class AutoCameraCalibrator:
 
         inlier_idx = np.abs(u_arr - best_u) < tol_px
         inlier_segs = road_segs[inlier_idx]
-        if np.count_nonzero(inlier_idx) >= 2:
+        mid_xs = 0.5 * (inlier_segs[:, 0] + inlier_segs[:, 2]) if len(inlier_segs) > 0 else np.array([])
+        has_bilateral = bool(np.any(mid_xs < 0.49 * w) and np.any(mid_xs > 0.51 * w))
+
+        if np.count_nonzero(inlier_idx) >= 2 and has_bilateral:
             w_in = w_arr[inlier_idx]
             u_in = u_arr[inlier_idx]
-            # Refine weighted mean with light prior weight toward cx
-            prior_w = 1.2 * min_len
+            prior_w = 2.0 * min_len
             best_u = float((np.sum(w_in * u_in) + prior_w * calib.intrinsics.cx) / (np.sum(w_in) + prior_w))
+            total_inlier_len = float(np.sum(w_in))
+            conf = float(np.clip(total_inlier_len / max(0.55 * w, 1.0), 0.0, 1.0))
+        else:
+            # Unilateral segments (e.g. intersection cross-street or turn) -> keep optical forward prior
+            best_u = float(0.25 * best_u + 0.75 * calib.intrinsics.cx)
+            conf = 0.12
 
         best_v = float(hv0 + slope_h * best_u)
-        total_inlier_len = float(np.sum(w_arr[inlier_idx]))
-        conf = float(np.clip(total_inlier_len / max(0.45 * w, 1.0), 0.0, 1.0))
-
         return road_segs, inlier_segs, (best_u, best_v), conf
 
     def _estimate_ego_lane_lateral_offset(
@@ -708,7 +760,6 @@ class AutoCameraCalibrator:
         """Unproject inlier road line segments to BEV (with t_y = 0) to locate left/right ego-lane
         markings, returning (lateral_offset_m, lane_width_m, left_y_m, right_y_m).
         """
-        # Temporarily evaluate with lateral_offset_m = 0
         saved_lat = calib.extrinsics.lateral_offset_m
         calib.extrinsics.lateral_offset_m = 0.0
         try:
@@ -726,57 +777,61 @@ class AutoCameraCalibrator:
         xyz0 = xyz0[valid]
         xyz1 = xyz1[valid]
 
-        # Sample points along each BEV segment within near/mid ego range X in [3.5m, 28m]
         y_samples = []
         w_samples = []
         for a, b in zip(xyz0, xyz1):
             seg_len_m = float(np.linalg.norm(b[:2] - a[:2]))
-            if seg_len_m < 0.6 or seg_len_m > 45.0:
+            if seg_len_m < 0.8 or seg_len_m > 45.0:
                 continue
-            # Check longitudinal alignment with +X_ego in BEV (within ~18 deg)
             dx_m = abs(float(b[0] - a[0]))
             dy_m = abs(float(b[1] - a[1]))
-            if dx_m < 0.5 or (dy_m / max(dx_m, 1e-6)) > 0.35:
+            if dx_m < 0.6 or (dy_m / max(dx_m, 1e-6)) > 0.28:
                 continue
             ts = np.linspace(0.0, 1.0, 7)
             pts = a[None, :2] + ts[:, None] * (b[:2] - a[:2])[None, :]
-            in_x = (pts[:, 0] >= 3.5) & (pts[:, 0] <= 28.0) & (np.abs(pts[:, 1]) <= 4.5)
+            in_x = (pts[:, 0] >= 4.0) & (pts[:, 0] <= 26.0) & (np.abs(pts[:, 1]) <= 4.2)
             if np.any(in_x):
                 y_samples.extend(pts[in_x, 1].tolist())
-                # Weight nearer segments more strongly
-                near_bonus = 1.0 / np.clip(pts[in_x, 0], 4.0, 28.0)
+                near_bonus = 1.0 / np.clip(pts[in_x, 0], 4.0, 26.0)
                 w_samples.extend((seg_len_m * near_bonus).tolist())
 
-        if len(y_samples) < 4:
+        if len(y_samples) < 6:
             return None, None, None, None
 
         ys = np.asarray(y_samples, dtype=np.float64)
         ws = np.asarray(w_samples, dtype=np.float64)
 
-        # Smooth 1D Gaussian KDE over Y in [-4.2, +4.2] m
         grid = np.linspace(-4.2, 4.2, 169)  # 5 cm resolution
-        bandwidth = 0.22
+        bandwidth = 0.20
         density = np.sum(
             ws[:, None] * np.exp(-0.5 * ((grid[None, :] - ys[:, None]) / bandwidth) ** 2),
             axis=0,
         )
 
-        # Nearest strong peak on Left: Y in [0.95m, 2.75m], and Right: Y in [-2.75m, -0.95m]
-        left_mask = (grid >= 0.95) & (grid <= 2.75)
-        right_mask = (grid >= -2.75) & (grid <= -0.95)
+        left_mask = (grid >= 1.15) & (grid <= 2.45)
+        right_mask = (grid >= -2.45) & (grid <= -1.15)
 
         left_peak_val = float(np.max(density[left_mask]))
         right_peak_val = float(np.max(density[right_mask]))
         max_overall = max(left_peak_val, right_peak_val, 1e-9)
 
-        y_left = float(grid[left_mask][int(np.argmax(density[left_mask]))]) if left_peak_val > 0.20 * max_overall else None
-        y_right = float(grid[right_mask][int(np.argmax(density[right_mask]))]) if right_peak_val > 0.20 * max_overall else None
+        y_left = (
+            float(grid[left_mask][int(np.argmax(density[left_mask]))])
+            if left_peak_val > 0.45 * max_overall
+            else None
+        )
+        y_right = (
+            float(grid[right_mask][int(np.argmax(density[right_mask]))])
+            if right_peak_val > 0.45 * max_overall
+            else None
+        )
 
         if y_left is not None and y_right is not None:
             lane_w = y_left - y_right
-            if 2.5 <= lane_w <= 4.7:
-                # Camera lateral offset relative to ego-lane centerline
-                lat_offset = -0.5 * (y_left + y_right)
+            if 2.85 <= lane_w <= 4.35:
+                # Bayesian shrinkage toward centered mount (0m) within typical windshield range
+                raw_lat = -0.5 * (y_left + y_right)
+                lat_offset = float(np.clip(0.60 * raw_lat, -0.38, 0.38))
                 return lat_offset, lane_w, y_left, y_right
 
         return None, None, y_left, y_right

@@ -88,6 +88,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="outputs",
         help="Directory to write calibration JSON, overlay image, BEV top-view, and 2x2 diagnostics.",
     )
+    parser.add_argument(
+        "--speed-preset",
+        default="balanced",
+        choices=["fast", "balanced", "high"],
+        help="Speed/accuracy trade-off preset for MoGe-2 3D geometry (fast=512px/600tok, balanced=640px/1200tok, high=800px/1800tok).",
+    )
     parser.add_argument("--no-grid", action="store_true", help="Disable metric ground grid on overlay.")
     parser.add_argument("--no-hud", action="store_true", help="Disable calibration HUD box on overlay.")
     return parser
@@ -104,8 +110,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: Unable to read image {img_path}", file=sys.stderr)
         return 1
 
+    preset_map = {
+        "fast": (512, 600),
+        "balanced": (640, 1200),
+        "high": (800, 1800),
+    }
+    inf_w, n_tok = preset_map[args.speed_preset]
+
     cfg = CalibratorConfig(
         camera_model=args.camera_model,
+        moge_infer_width=inf_w,
+        moge_num_tokens=n_tok,
         longitudinal_offset_m=args.longitudinal_offset,
         lane_width_scale_prior_m=args.lane_width_prior,
     )
@@ -163,7 +178,15 @@ def main(argv: list[str] | None = None) -> int:
     intr = calib.intrinsics
     extr = calib.extrinsics
     diag = calib.diagnostics
-    print(f"=== Auto-Calibration Complete ({dt_s:.2f}s on {calibrator.device}) ===")
+    tm = diag.timing_ms
+    print(f"=== Auto-Calibration Complete ({dt_s:.2f}s wall incl. model init | {tm.get('total_ms', 0):.0f}ms warm inference on {calibrator.device}) ===")
+    if tm:
+        print(
+            f"  Stage Latency   : GeoCalib={tm.get('geocalib_ms', 0):.0f}ms | "
+            f"MoGe-2={tm.get('moge_forward_ms', 0):.0f}ms | "
+            f"RoadRANSAC={tm.get('road_plane_ransac_ms', 0):.0f}ms | "
+            f"LaneVP+BEV={tm.get('lane_vp_bev_ms', 0):.0f}ms"
+        )
     print(f"  Image Size      : {intr.width} x {intr.height} ({intr.distortion_model}, k1={intr.k1:+.4f})")
     print(f"  Intrinsics      : fx={intr.fx:.1f}px, fy={intr.fy:.1f}px, HFoV={intr.hfov_deg:.2f} deg, VFoV={intr.vfov_deg:.2f} deg")
     print(f"  Mounting Pose   : Height={extr.height_m:.3f}m, Lateral={extr.lateral_offset_m:+.3f}m, Longitudinal={extr.longitudinal_offset_m:+.2f}m")

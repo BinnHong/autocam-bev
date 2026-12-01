@@ -362,6 +362,7 @@ class CalibrationDiagnostics:
     lane_scale_factor_applied: float = 1.0
     horizon_uv_left_right: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
     overall_confidence: float = 0.0
+    timing_ms: Dict[str, float] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
 
