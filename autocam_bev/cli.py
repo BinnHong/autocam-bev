@@ -1,4 +1,6 @@
-"""Command-line interface for variable-frame camera auto-calibration and example E2E BEV overlay."""
+"""Command-line interface for variable-frame camera auto-calibration, F-theta/optical-center support,
+and held-out Center vs. Edge reprojection error evaluation.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +15,11 @@ from .calibrator import (
     CalibratorConfig,
     load_calibration_frames,
 )
+from .evaluation import (
+    evaluate_heldout_correspondences_json,
+    evaluate_heldout_frames_self_supervised,
+    split_calibration_and_heldout_frames,
+)
 from .overlay import (
     render_bev_topdown_panel,
     render_diagnostic_composite,
@@ -26,8 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="autocam-bev",
         description=(
             "Accept 1..N front-facing frames (images, folder, or video), infer locked camera "
-            "intrinsics & extrinsics via multi-frame consensus, output calibration JSON, and "
-            "generate a verification example overlay image."
+            "intrinsics & extrinsics (including measured optical center and F-theta wide-angle lens model), "
+            "report Center vs. Edge reprojection error on held-out frames, and generate an example overlay."
         ),
     )
     parser.add_argument(
@@ -51,7 +58,56 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-frames",
         type=int,
         default=6,
-        help="Maximum number of frames evenly sampled when calibrating from folder/video/list (default: 6).",
+        help="Maximum number of calibration frames sampled from folder/video/list (default: 6).",
+    )
+    parser.add_argument(
+        "--camera-model",
+        default="pinhole",
+        choices=["pinhole", "simple_radial", "radial", "simple_divisional", "f_theta"],
+        help="Camera projection / lens model (use 'f_theta' for wide-angle equidistant / F-theta lenses).",
+    )
+    parser.add_argument(
+        "--optical-center",
+        nargs=2,
+        type=float,
+        metavar=("CX", "CY"),
+        default=None,
+        help="Measured optical center (cx, cy) in pixels to lock during multi-frame calibration.",
+    )
+    parser.add_argument(
+        "--known-distortion",
+        nargs="+",
+        type=float,
+        default=None,
+        help="Optional measured distortion coefficients (k1 [k2 k3 k4]) for radial or f_theta lens.",
+    )
+    parser.add_argument(
+        "--eval-image",
+        nargs="+",
+        default=None,
+        help="Held-out frame image path(s) NOT used in calibration, for Center vs. Edge reprojection evaluation.",
+    )
+    parser.add_argument(
+        "--eval-dir",
+        default=None,
+        help="Directory of held-out frames NOT used in calibration.",
+    )
+    parser.add_argument(
+        "--holdout-frames",
+        type=int,
+        default=0,
+        help="Automatically hold out M frames from the input sequence/video (excluded from calibration) for validation.",
+    )
+    parser.add_argument(
+        "--eval-gt-json",
+        default=None,
+        help="Optional Ground-Truth calibration or 3D-2D correspondences JSON for exact held-out Center vs. Edge error.",
+    )
+    parser.add_argument(
+        "--center-radius-ratio",
+        type=float,
+        default=0.50,
+        help="Normalized half-diagonal radius boundary separating Center (< ratio) and Edge (>= ratio) regions (default: 0.50).",
     )
     parser.add_argument(
         "--trajectory",
@@ -78,12 +134,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="iso8855_x_fwd_y_left",
         choices=["iso8855_x_fwd_y_left", "x_right_y_fwd"],
         help="Coordinate convention of input trajectory file.",
-    )
-    parser.add_argument(
-        "--camera-model",
-        default="pinhole",
-        choices=["pinhole", "simple_radial", "simple_divisional"],
-        help="Camera projection / lens distortion model.",
     )
     parser.add_argument(
         "--longitudinal-offset",
@@ -136,7 +186,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _resolve_prefix(args: argparse.Namespace) -> str:
+def _resolve_prefix(args: argparse.Namespace, n_calib: int) -> str:
     if args.output_prefix:
         return str(args.output_prefix)
     if args.video:
@@ -145,7 +195,7 @@ def _resolve_prefix(args: argparse.Namespace) -> str:
         return Path(args.image_dir).resolve().name
     if args.image:
         first_stem = Path(args.image[0]).stem
-        return first_stem if len(args.image) == 1 else f"{first_stem}_consensus{len(args.image)}f"
+        return first_stem if n_calib == 1 else f"{first_stem}_consensus{n_calib}f"
     return "camera"
 
 
@@ -156,15 +206,32 @@ def main(argv: list[str] | None = None) -> int:
     if not args.image and not args.image_dir and not args.video:
         parser.error("Provide at least one input source: --image (-i), --image-dir, or --video.")
 
+    total_sample_cap = args.max_frames + max(int(args.holdout_frames), 0) if args.max_frames > 0 else 0
     try:
-        frames_bgr, frame_labels = load_calibration_frames(
+        all_frames_bgr, all_labels = load_calibration_frames(
             image_paths=args.image,
             image_dir=args.image_dir,
             video_path=args.video,
-            max_frames=args.max_frames,
+            max_frames=total_sample_cap,
         )
+        if args.holdout_frames > 0:
+            frames_bgr, frame_labels, eval_frames_bgr, eval_labels = split_calibration_and_heldout_frames(
+                all_frames_bgr, all_labels, holdout_count=args.holdout_frames
+            )
+        else:
+            frames_bgr, frame_labels = all_frames_bgr, all_labels
+            eval_frames_bgr, eval_labels = [], []
+
+        if args.eval_image or args.eval_dir:
+            ext_f, ext_l = load_calibration_frames(
+                image_paths=args.eval_image,
+                image_dir=args.eval_dir,
+                max_frames=12,
+            )
+            eval_frames_bgr.extend(ext_f)
+            eval_labels.extend(ext_l)
     except Exception as exc:
-        print(f"Error loading input frames: {exc}", file=sys.stderr)
+        print(f"Error loading input/held-out frames: {exc}", file=sys.stderr)
         return 1
 
     out_dir = Path(args.output_dir)
@@ -177,8 +244,13 @@ def main(argv: list[str] | None = None) -> int:
     }
     inf_w, n_tok = preset_map[args.speed_preset]
 
+    pp_xy = (float(args.optical_center[0]), float(args.optical_center[1])) if args.optical_center else None
+    dist_tuple = tuple(float(x) for x in args.known_distortion) if args.known_distortion else None
+
     cfg = CalibratorConfig(
         camera_model=args.camera_model,
+        principal_point_xy=pp_xy,
+        known_distortion=dist_tuple,
         moge_infer_width=inf_w,
         moge_num_tokens=n_tok,
         longitudinal_offset_m=args.longitudinal_offset,
@@ -190,6 +262,8 @@ def main(argv: list[str] | None = None) -> int:
     report = calibrator.calibrate_frames(
         frames_bgr,
         camera_model=args.camera_model,
+        principal_point_xy=pp_xy,
+        known_distortion=dist_tuple,
         longitudinal_offset_m=args.longitudinal_offset,
         known_hfov_deg=args.known_hfov,
         known_height_m=args.known_height,
@@ -201,12 +275,31 @@ def main(argv: list[str] | None = None) -> int:
     rep_art = report.representative_artifacts
     rep_label = frame_labels[report.representative_index]
 
+    # Evaluate Center vs. Edge reprojection error on held-out frames if provided
+    heldout_report = None
+    if args.eval_gt_json:
+        heldout_report = evaluate_heldout_correspondences_json(
+            calib,
+            args.eval_gt_json,
+            center_radius_ratio=args.center_radius_ratio,
+        )
+    elif eval_frames_bgr:
+        heldout_report = evaluate_heldout_frames_self_supervised(
+            calib,
+            eval_frames_bgr,
+            heldout_labels=eval_labels,
+            center_radius_ratio=args.center_radius_ratio,
+        )
+
+    if heldout_report is not None:
+        calib.diagnostics.heldout_reprojection = heldout_report.to_dict()
+
     if args.trajectory:
         trajs = load_trajectories(args.trajectory, coord_convention=args.coord_convention)
     else:
         trajs = make_demo_alpamayo_trajectories(preset=args.preset)
 
-    prefix = _resolve_prefix(args)
+    prefix = _resolve_prefix(args, len(frames_bgr))
     json_path = out_dir / f"{prefix}_calibration.json"
     overlay_path = out_dir / f"{prefix}_example_overlay.jpg"
 
@@ -247,7 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     n_used = diag.num_frames_used
 
     print(
-        f"=== Auto-Calibration Complete ({n_used} frame{'s' if n_used > 1 else ''} | "
+        f"=== Auto-Calibration Complete ({n_used} calib frame{'s' if n_used > 1 else ''} | "
         f"{dt_s:.2f}s wall | {tm.get('total_ms', 0):.0f}ms warm inference on {calibrator.device}) ==="
     )
     print(f"  Representative  : [{report.representative_index + 1}/{n_used}] {rep_label}")
@@ -259,12 +352,18 @@ def main(argv: list[str] | None = None) -> int:
             f"std(Pitch)={dp.get('pitch_std_deg', 0):.2f} deg | "
             f"std(Yaw)={dp.get('yaw_std_deg', 0):.2f} deg"
         )
-    print(f"  Image Size      : {intr.width} x {intr.height} ({intr.distortion_model}, k1={intr.k1:+.4f})")
+    print(
+        f"  Lens & Center   : {intr.width}x{intr.height} | model={intr.distortion_model} (k1={intr.k1:+.4f}) | "
+        f"cx={intr.cx:.1f}, cy={intr.cy:.1f} [{diag.principal_point_source}]"
+    )
     print(f"  Intrinsics      : fx={intr.fx:.1f}px, fy={intr.fy:.1f}px, HFoV={intr.hfov_deg:.2f} deg, VFoV={intr.vfov_deg:.2f} deg")
     print(f"  Mounting Pose   : Height={extr.height_m:.3f}m, Lateral={extr.lateral_offset_m:+.3f}m, Longitudinal={extr.longitudinal_offset_m:+.2f}m")
     print(f"  Orientation     : Pitch(down)={extr.pitch_down_deg:+.2f} deg, Roll={extr.roll_deg:+.2f} deg, Yaw(left)={extr.yaw_left_deg:+.2f} deg")
     if diag.estimated_lane_width_m is not None:
         print(f"  Ego-Lane BEV    : Width={diag.estimated_lane_width_m:.2f}m")
+    if heldout_report is not None:
+        for line in heldout_report.format_summary_lines():
+            print(line)
     print(f"  Confidence      : {diag.overall_confidence:.2f} (Road RANSAC inliers={diag.road_plane_inlier_count}, RMSE={diag.road_plane_rmse_m}m)")
     print("  Saved Outputs   :")
     for p in saved_paths:

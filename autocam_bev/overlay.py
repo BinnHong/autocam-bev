@@ -96,13 +96,20 @@ def _apply_foreground_occlusion_mask(
         if scene_depth_m.shape[:2] != (h, w)
         else scene_depth_m.astype(np.float32)
     )
-    # Analytical ground-plane depth Z_ground(u, v) = -h_cam / ((u_up^T K^-1) [u, v, 1]^T)
+    # Distortion-aware ground-plane depth Z_ground(u, v) via exact ray-plane intersection
     u_up = calib.extrinsics.up_vector_in_cam
-    a, b, c = (u_up @ calib.intrinsics.K_inv).tolist()
-    uu, vv = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    denom = a * uu + b * vv + c
-    below_horizon = denom < -1e-4
-    z_ground = np.where(below_horizon, -float(calib.extrinsics.height_m) / np.minimum(denom, -1e-4), np.inf)
+    gw, gh = min(w, 160), min(h, 96)
+    uu_s, vv_s = np.meshgrid(
+        np.linspace(0.0, float(w - 1), gw),
+        np.linspace(0.0, float(h - 1), gh),
+    )
+    rays_s = calib.intrinsics.pixel_to_ray(np.stack([uu_s, vv_s], axis=-1), normalize=True)
+    dot_up = np.sum(rays_s * u_up[None, None, :], axis=-1)
+    below_s = (dot_up < -1e-4) & (rays_s[..., 2] > 1e-4)
+    lam_s = np.where(below_s, -float(calib.extrinsics.height_m) / np.minimum(dot_up, -1e-4), np.inf)
+    zg_s = np.where(below_s, lam_s * rays_s[..., 2], 1e6).astype(np.float32)
+    z_ground = cv2.resize(zg_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    below_horizon = z_ground < 5e5
 
     # Pixel is foreground obstacle / ego interior hood if metric depth is significantly closer than ground
     fg_mask = (
@@ -159,16 +166,23 @@ def _draw_metric_ground_grid(
 
 def _draw_horizon_and_vp(canvas: np.ndarray, calib: CalibrationResult, scale: float = 1.0) -> None:
     h, w = canvas.shape[:2]
-    (u1, v1), (u2, v2) = calib.horizon_segment_uv()
-    if -h < v1 < 2 * h and -h < v2 < 2 * h:
-        # Dashed horizon line
-        num_dashes = 36
-        for i in range(0, num_dashes, 2):
-            t0 = i / num_dashes
-            t1 = min((i + 1) / num_dashes, 1.0)
-            p0 = (int(round(u1 + t0 * (u2 - u1))), int(round(v1 + t0 * (v2 - v1))))
-            p1 = (int(round(u1 + t1 * (u2 - u1))), int(round(v1 + t1 * (v2 - v1))))
-            cv2.line(canvas, p0, p1, (90, 220, 255), max(int(round(1.5 * scale)), 1), cv2.LINE_AA)
+    h_curve = calib.horizon_curve_uv(num_points=73)
+    if len(h_curve) >= 2:
+        thick = max(int(round(1.5 * scale)), 1)
+        for i in range(0, len(h_curve) - 1, 2):
+            x0, y0 = h_curve[i]
+            x1, y1 = h_curve[i + 1]
+            if (-0.3 * w <= x0 <= 1.3 * w or -0.3 * w <= x1 <= 1.3 * w) and (
+                -0.5 * h <= y0 <= 1.5 * h and -0.5 * h <= y1 <= 1.5 * h
+            ):
+                cv2.line(
+                    canvas,
+                    (int(round(x0)), int(round(y0))),
+                    (int(round(x1)), int(round(y1))),
+                    (90, 220, 255),
+                    thick,
+                    cv2.LINE_AA,
+                )
 
     u_vp, v_vp = calib.forward_vanishing_point_uv()
     if -0.2 * w <= u_vp <= 1.2 * w and -0.2 * h <= v_vp <= 1.2 * h:
@@ -555,8 +569,8 @@ def _draw_calibration_hud(
     intr = calib.intrinsics
     extr = calib.extrinsics
     line1 = (
-        f"AutoCalib | HFoV {intr.hfov_deg:.1f} deg  VFoV {intr.vfov_deg:.1f} deg  "
-        f"f=({intr.fx:.0f},{intr.fy:.0f})px  k1={intr.k1:+.3f}"
+        f"AutoCalib [{intr.distortion_model}] | HFoV {intr.hfov_deg:.1f} deg  "
+        f"f=({intr.fx:.0f},{intr.fy:.0f})px  c=({intr.cx:.0f},{intr.cy:.0f})  k1={intr.k1:+.3f}"
     )
     line2 = (
         f"Pose (ISO-8855) | Height {extr.height_m:.2f}m  Lat {extr.lateral_offset_m:+.2f}m  "

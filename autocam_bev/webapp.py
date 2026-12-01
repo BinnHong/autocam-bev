@@ -1,4 +1,6 @@
-"""FastAPI Web Studio & REST API for Variable-Frame Auto-Calibration and Alpamayo Trajectory Overlay."""
+"""FastAPI Web Studio & REST API for Variable-Frame Auto-Calibration, F-theta/Optical-Center Support,
+and Held-Out Center vs. Edge Reprojection Evaluation.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +9,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -18,6 +20,10 @@ from .calibrator import (
     CalibratorConfig,
     load_calibration_frames,
 )
+from .evaluation import (
+    evaluate_heldout_frames_self_supervised,
+    split_calibration_and_heldout_frames,
+)
 from .overlay import render_bev_topdown_panel, render_trajectory_overlay
 from .trajectory import load_trajectories, make_demo_alpamayo_trajectories
 
@@ -26,8 +32,8 @@ SAMPLES_DIR = ROOT_DIR / "samples"
 VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
 app = FastAPI(
-    title="AutoCam-BEV: Variable-Frame Camera Calibration & Alpamayo Trajectory Overlay API",
-    version="0.2.0",
+    title="AutoCam-BEV: Wide-Angle F-theta & Variable-Frame Camera Calibration API",
+    version="0.3.0",
 )
 
 _CALIBRATOR: Optional[AutoCameraCalibrator] = None
@@ -45,6 +51,41 @@ def _encode_jpeg_b64(img_bgr: np.ndarray, quality: int = 90) -> str:
     if not ok:
         raise RuntimeError("Failed to encode image")
     return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+async def _decode_uploads_to_frames(
+    uploads: List[UploadFile], max_f: int
+) -> Tuple[List[np.ndarray], List[str]]:
+    first_ext = Path(uploads[0].filename or "").suffix.lower()
+    if len(uploads) == 1 and (
+        first_ext in VIDEO_EXTS or (uploads[0].content_type or "").startswith("video/")
+    ):
+        suffix = first_ext if first_ext else ".mp4"
+        raw_vid = await uploads[0].read()
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+            tmp.write(raw_vid)
+            tmp.flush()
+            return load_calibration_frames(video_path=tmp.name, max_frames=max_f)
+
+    if len(uploads) > max_f:
+        idxs = np.linspace(0, len(uploads) - 1, max_f).round().astype(int)
+        uploads = [uploads[i] for i in idxs]
+    frames_bgr: List[np.ndarray] = []
+    frame_labels: List[str] = []
+    for up in uploads:
+        raw = await up.read()
+        arr = np.frombuffer(raw, dtype=np.uint8)
+        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise HTTPException(status_code=400, detail=f"Invalid uploaded image: {up.filename}")
+        frames_bgr.append(bgr)
+        frame_labels.append(up.filename or "frame.jpg")
+    h0, w0 = frames_bgr[0].shape[:2]
+    frames_bgr = [
+        f if f.shape[:2] == (h0, w0) else cv2.resize(f, (w0, h0), interpolation=cv2.INTER_AREA)
+        for f in frames_bgr
+    ]
+    return frames_bgr, frame_labels
 
 
 @app.get("/api/download_zip")
@@ -93,9 +134,13 @@ def get_sample_image(name: str) -> Dict[str, Any]:
 async def api_calibrate(
     images: Optional[List[UploadFile]] = File(default=None),
     image: Optional[UploadFile] = File(default=None),
+    eval_images: Optional[List[UploadFile]] = File(default=None),
     sample_name: Optional[str] = Form(default=None),
     max_frames: int = Form(default=6),
+    holdout_frames: int = Form(default=0),
     camera_model: str = Form(default="pinhole"),
+    optical_center_x: Optional[str] = Form(default=None),
+    optical_center_y: Optional[str] = Form(default=None),
     longitudinal_offset_m: float = Form(default=1.50),
     preset: str = Form(default="multimodal_highway"),
     trajectory_json: Optional[str] = Form(default=None),
@@ -106,42 +151,24 @@ async def api_calibrate(
     if image is not None and image.filename:
         uploads.append(image)
 
-    frames_bgr: List[np.ndarray] = []
-    frame_labels: List[str] = []
+    eval_uploads: List[UploadFile] = []
+    if eval_images:
+        eval_uploads.extend([u for u in eval_images if u is not None and u.filename])
+
+    hold_n = max(0, min(int(holdout_frames), 6))
     max_f = max(1, min(int(max_frames), 12))
 
+    eval_frames_bgr: List[np.ndarray] = []
+    eval_labels: List[str] = []
+
     if uploads:
-        # Check if user uploaded a video file or 1..N image files
-        first_ext = Path(uploads[0].filename or "").suffix.lower()
-        if len(uploads) == 1 and (
-            first_ext in VIDEO_EXTS or (uploads[0].content_type or "").startswith("video/")
-        ):
-            suffix = first_ext if first_ext else ".mp4"
-            raw_vid = await uploads[0].read()
-            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
-                tmp.write(raw_vid)
-                tmp.flush()
-                frames_bgr, frame_labels = load_calibration_frames(
-                    video_path=tmp.name,
-                    max_frames=max_f,
-                )
+        all_frames, all_labels = await _decode_uploads_to_frames(uploads, max_f + hold_n)
+        if hold_n > 0 and len(all_frames) >= 2:
+            frames_bgr, frame_labels, eval_frames_bgr, eval_labels = split_calibration_and_heldout_frames(
+                all_frames, all_labels, holdout_count=hold_n
+            )
         else:
-            if len(uploads) > max_f:
-                idxs = np.linspace(0, len(uploads) - 1, max_f).round().astype(int)
-                uploads = [uploads[i] for i in idxs]
-            for up in uploads:
-                raw = await up.read()
-                arr = np.frombuffer(raw, dtype=np.uint8)
-                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                if bgr is None:
-                    raise HTTPException(status_code=400, detail=f"Invalid uploaded image: {up.filename}")
-                frames_bgr.append(bgr)
-                frame_labels.append(up.filename or "frame.jpg")
-            h0, w0 = frames_bgr[0].shape[:2]
-            frames_bgr = [
-                f if f.shape[:2] == (h0, w0) else cv2.resize(f, (w0, h0), interpolation=cv2.INTER_AREA)
-                for f in frames_bgr
-            ]
+            frames_bgr, frame_labels = all_frames, all_labels
     elif sample_name:
         safe_name = Path(sample_name).name
         p = SAMPLES_DIR / safe_name
@@ -155,16 +182,39 @@ async def api_calibrate(
     else:
         raise HTTPException(status_code=400, detail="Provide uploaded image(s)/video or sample_name")
 
+    if eval_uploads:
+        ext_f, ext_l = await _decode_uploads_to_frames(eval_uploads, 8)
+        eval_frames_bgr.extend(ext_f)
+        eval_labels.extend(ext_l)
+
+    pp_xy: Optional[Tuple[float, float]] = None
+    if optical_center_x and optical_center_x.strip() and optical_center_y and optical_center_y.strip():
+        try:
+            pp_xy = (float(optical_center_x.strip()), float(optical_center_y.strip()))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid optical_center_x / optical_center_y")
+
     calibrator = get_calibrator()
     report = calibrator.calibrate_frames(
         frames_bgr,
         camera_model=camera_model,  # type: ignore[arg-type]
+        principal_point_xy=pp_xy,
         longitudinal_offset_m=longitudinal_offset_m,
     )
     calib = report.calibration
     rep_bgr = report.representative_frame_bgr
     rep_art = report.representative_artifacts
     rep_label = frame_labels[report.representative_index]
+
+    heldout_dict = None
+    if eval_frames_bgr:
+        heldout_rep = evaluate_heldout_frames_self_supervised(
+            calib,
+            eval_frames_bgr,
+            heldout_labels=eval_labels,
+        )
+        heldout_dict = heldout_rep.to_dict()
+        calib.diagnostics.heldout_reprojection = heldout_dict
 
     if trajectory_json and trajectory_json.strip():
         trajs = load_trajectories(json.loads(trajectory_json))
@@ -181,6 +231,7 @@ async def api_calibrate(
             "representative_index": report.representative_index,
             "representative_label": rep_label,
             "frame_labels": frame_labels,
+            "heldout_evaluation": heldout_dict,
             "trajectories": [
                 {
                     "label": t.label,
@@ -205,8 +256,8 @@ INDEX_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutoCam-BEV — 가변 N-프레임 자동 캘리브레이션 & Alpamayo 2D 경로 오버레이 스튜디오</title>
-  <meta name="description" content="1~N장 전방 프레임 또는 주행 영상으로부터 고정 카메라 파라미터를 추론하고 검증용 예시 오버레이 사진을 생성하는 시스템" />
+  <title>AutoCam-BEV — 광각 F-theta & 다중 프레임 자동 캘리브레이션 스튜디오</title>
+  <meta name="description" content="실측 광학 중심 지정 및 F-theta 렌즈 모델을 지원하는 가변 N-프레임 카메라 보정 & 미사용 프레임 중앙/가장자리 오차 평가 시스템" />
   <style>
     :root {
       --bg: hsl(212, 24%, 8%);
@@ -254,7 +305,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
     .layout {
       display: grid;
-      grid-template-columns: 365px minmax(0, 1fr);
+      grid-template-columns: 375px minmax(0, 1fr);
       gap: 18px;
       padding: 18px 24px 28px;
       max-width: 1680px;
@@ -277,11 +328,11 @@ INDEX_HTML = """<!DOCTYPE html>
       letter-spacing: 0.06em;
       color: var(--muted);
     }
-    .control-group { margin-bottom: 14px; }
+    .control-group { margin-bottom: 13px; }
     label.ctrl-label {
       display: flex;
       justify-content: space-between;
-      font-size: 0.82rem;
+      font-size: 0.81rem;
       margin-bottom: 5px;
       color: var(--text);
     }
@@ -291,25 +342,30 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 0.80rem;
     }
     .hint {
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       color: var(--muted);
       margin-top: 4px;
     }
-    select, input[type="file"], textarea {
+    select, input[type="file"], input[type="number"], textarea {
       width: 100%;
       background: var(--surface-elevated);
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 7px;
-      padding: 8px 10px;
-      font-size: 0.84rem;
+      padding: 7px 10px;
+      font-size: 0.83rem;
       font-family: inherit;
+    }
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
     }
     textarea {
       font-family: var(--font-mono);
       font-size: 0.76rem;
       resize: vertical;
-      min-height: 78px;
+      min-height: 70px;
     }
     input[type="range"] {
       width: 100%;
@@ -370,7 +426,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
     .metrics-bar {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
       gap: 10px;
       margin-top: 14px;
     }
@@ -380,10 +436,10 @@ INDEX_HTML = """<!DOCTYPE html>
       border-radius: 8px;
       padding: 10px 12px;
     }
-    .metric-box .k { font-size: 0.74rem; color: var(--muted); }
+    .metric-box .k { font-size: 0.73rem; color: var(--muted); }
     .metric-box .v {
       font-family: var(--font-mono);
-      font-size: 0.94rem;
+      font-size: 0.92rem;
       font-weight: 600;
       margin-top: 3px;
       color: var(--text);
@@ -398,8 +454,8 @@ INDEX_HTML = """<!DOCTYPE html>
 <body>
   <header>
     <div>
-      <h1>AutoCam-BEV · 가변 N-프레임 자동 캘리브레이션 & 예시 오버레이 생성기</h1>
-      <div class="subtitle">1~N장 사진 또는 주행 영상 입력 → 단일 고정 calibration.json 합의 출력 + 대표 프레임 검증 오버레이</div>
+      <h1>AutoCam-BEV · 광각 F-Theta & 다중 프레임 보정 스튜디오</h1>
+      <div class="subtitle">실측 광학 중심(cx, cy) + F-theta 렌즈 모델 보정 및 미사용(Held-out) 프레임 중앙/가장자리 재투영 오차 검증</div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
       <div id="statusText" class="status-line">Ready</div>
@@ -411,7 +467,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <main class="layout">
     <aside class="panel">
-      <h2 class="section-title">1. 가변 프레임 입력 & 파라미터 추론</h2>
+      <h2 class="section-title">1. 다중 프레임 입력 & 광각 렌즈 설정</h2>
       <div class="control-group">
         <label class="ctrl-label" for="sampleSelect">내장 주행 샘플 선택</label>
         <select id="sampleSelect">
@@ -421,21 +477,34 @@ INDEX_HTML = """<!DOCTYPE html>
         </select>
       </div>
       <div class="control-group">
-        <label class="ctrl-label" for="fileInput">직접 사진(1~N장 다중 선택) 또는 영상 업로드</label>
+        <label class="ctrl-label" for="fileInput">보정용 사진(1~N장) 또는 영상 업로드</label>
         <input id="fileInput" type="file" accept="image/*,video/*" multiple />
-        <div class="hint">동일 카메라의 연속 프레임 여러 장이나 .mp4 영상을 올리면 중앙값 합의로 파라미터를 고정합니다.</div>
       </div>
       <div class="control-group">
-        <label class="ctrl-label">최대 샘플링 프레임 수 <span id="valMaxF" class="val">6장</span></label>
-        <input id="slMaxF" type="range" min="1" max="10" step="1" value="6" />
-      </div>
-      <div class="control-group">
-        <label class="ctrl-label" for="camModelSelect">카메라 렌즈 왜곡 모델</label>
+        <label class="ctrl-label" for="camModelSelect">카메라 렌즈 모델</label>
         <select id="camModelSelect">
           <option value="pinhole">Pinhole (표준 전방 카메라)</option>
-          <option value="simple_radial">Simple Radial k1 (광각 왜곡 보정)</option>
-          <option value="simple_divisional">Simple Divisional (초광각/어안 120°+)</option>
+          <option value="f_theta">F-Theta (광각/등거리 어안 r = f·θ)</option>
+          <option value="simple_radial">Simple Radial k1 (방사 왜곡)</option>
+          <option value="simple_divisional">Simple Divisional (초광각 나눗셈 모델)</option>
         </select>
+      </div>
+      <div class="control-group">
+        <label class="ctrl-label">실측 광학 중심 (cx, cy px · 선택 지정)</label>
+        <div class="two-col">
+          <input id="optCx" type="number" step="0.1" placeholder="cx (비우면 자동)" />
+          <input id="optCy" type="number" step="0.1" placeholder="cy (비우면 자동)" />
+        </div>
+        <div class="hint">입력 시 다중 프레임 보정 전 과정에서 실측 광학 중심으로 고정 정렬합니다.</div>
+      </div>
+      <div class="control-group">
+        <label class="ctrl-label" for="evalFileInput">검증 전용 미사용 프레임 업로드 (선택)</label>
+        <input id="evalFileInput" type="file" accept="image/*,video/*" multiple />
+        <div class="hint">또는 아래 슬라이더로 업로드 시퀀스 중 일부를 보정에서 제외해 검증할 수 있습니다.</div>
+      </div>
+      <div class="control-group">
+        <label class="ctrl-label">자동 분리 검증(Hold-out) 프레임 수 <span id="valHold" class="val">0장</span></label>
+        <input id="slHold" type="range" min="0" max="4" step="1" value="0" />
       </div>
       <div class="control-group">
         <label class="ctrl-label" for="presetSelect">검증용 Alpamayo BEV 경로 프리셋</label>
@@ -456,7 +525,7 @@ INDEX_HTML = """<!DOCTYPE html>
       <h2 class="section-title">2. 실시간 파라미터 미세조정 (60fps 투영)</h2>
       <div class="control-group">
         <label class="ctrl-label">수평 화각 HFoV <span id="valHfov" class="val">65.0°</span></label>
-        <input id="slHfov" type="range" min="30" max="135" step="0.2" value="65.0" />
+        <input id="slHfov" type="range" min="30" max="150" step="0.2" value="65.0" />
       </div>
       <div class="control-group">
         <label class="ctrl-label">카메라 설치 높이 h_cam <span id="valHeight" class="val">1.35 m</span></label>
@@ -503,13 +572,12 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="metrics-bar">
-        <div class="metric-box"><div class="k">합의 프레임 수</div><div id="mFrames" class="v">—</div></div>
-        <div class="metric-box"><div class="k">추론 화각 (HFoV / VFoV)</div><div id="mFov" class="v">—</div></div>
-        <div class="metric-box"><div class="k">초점거리 (fx, fy)</div><div id="mFocal" class="v">—</div></div>
-        <div class="metric-box"><div class="k">설치 높이 (h_cam)</div><div id="mHeight" class="v">—</div></div>
-        <div class="metric-box"><div class="k">자세 (Pitch / Roll / Yaw)</div><div id="mPose" class="v">—</div></div>
-        <div class="metric-box"><div class="k">횡오프셋 / 차선폭</div><div id="mLane" class="v">—</div></div>
-        <div class="metric-box"><div class="k">신뢰도 / 노면 Inliers</div><div id="mConf" class="v">—</div></div>
+        <div class="metric-box"><div class="k">렌즈 모델 / 합의 프레임</div><div id="mFrames" class="v">—</div></div>
+        <div class="metric-box"><div class="k">화각 (HFoV / VFoV)</div><div id="mFov" class="v">—</div></div>
+        <div class="metric-box"><div class="k">초점거리 / 광학중심 (cx,cy)</div><div id="mFocal" class="v">—</div></div>
+        <div class="metric-box"><div class="k">설치 높이 / 자세 (P/R/Y)</div><div id="mPose" class="v">—</div></div>
+        <div class="metric-box"><div class="k">미사용 프레임 중앙 오차</div><div id="mHoldCenter" class="v">—</div></div>
+        <div class="metric-box"><div class="k">미사용 프레임 가장자리 오차</div><div id="mHoldEdge" class="v">—</div></div>
       </div>
     </section>
   </main>
@@ -520,18 +588,16 @@ INDEX_HTML = """<!DOCTYPE html>
       width: 1280,
       height: 720,
       calibJson: null,
-      serverOverlayUrl: null,
       trajectories: [],
-      laneSegments: [],
-      params: { hfov: 65, height: 1.35, pitch: 3.5, yaw: 0, roll: 0, lat: 0, lon: 1.5, k1: 0, model: 'pinhole' }
+      params: { hfov: 65, cx: 640, cy: 360, height: 1.35, pitch: 3.5, yaw: 0, roll: 0, lat: 0, lon: 1.5, k1: 0, k2: 0, model: 'pinhole' }
     };
 
     const canvas = document.getElementById('overlayCanvas');
     const ctx = canvas.getContext('2d');
     const statusText = document.getElementById('statusText');
 
-    document.getElementById('slMaxF').addEventListener('input', (e) => {
-      document.getElementById('valMaxF').textContent = `${e.target.value}장`;
+    document.getElementById('slHold').addEventListener('input', (e) => {
+      document.getElementById('valHold').textContent = `${e.target.value}장`;
     });
 
     function rotX(a) { const c=Math.cos(a), s=Math.sin(a); return [[1,0,0],[0,c,s],[0,-s,c]]; }
@@ -552,30 +618,53 @@ INDEX_HTML = """<!DOCTYPE html>
 
     function buildProjector() {
       const W = state.width, H = state.height;
-      const fx = (W / 2) / Math.tan((state.params.hfov * Math.PI / 180) / 2);
+      const model = state.params.model || 'pinhole';
+      const k1 = state.params.k1 || 0, k2 = state.params.k2 || 0;
+      const cx = state.params.cx || (W / 2), cy = state.params.cy || (H / 2);
+      const halfRad = (state.params.hfov * Math.PI / 180) / 2;
+      let fx;
+      if (model === 'f_theta') {
+        const thd = halfRad * (1 + k1 * halfRad * halfRad + k2 * Math.pow(halfRad, 4));
+        fx = (W / 2) / Math.max(thd, 1e-5);
+      } else {
+        fx = (W / 2) / Math.tan(halfRad);
+      }
       const fy = fx;
-      const cx = W / 2, cy = H / 2;
       const R0 = [[0,-1,0],[0,0,-1],[1,0,0]];
       const r = state.params.roll * Math.PI / 180;
       const p = -state.params.pitch * Math.PI / 180;
       const y = -state.params.yaw * Math.PI / 180;
       const R = matMul(rotZ(r), matMul(rotX(p), matMul(rotY(y), R0)));
       const tCam = [state.params.lon, state.params.lat, state.params.height];
-      const k1 = state.params.k1 || 0;
+
+      function projectCamDir(pc) {
+        if (pc[2] <= 0.05) return null;
+        if (model === 'f_theta') {
+          const rxy = Math.hypot(pc[0], pc[1]);
+          const theta = Math.atan2(rxy, pc[2]);
+          const t2 = theta * theta;
+          const thd = theta * (1 + k1 * t2 + k2 * t2 * t2);
+          const sc = rxy > 1e-8 ? thd / rxy : 1.0 / pc[2];
+          return [fx * pc[0] * sc + cx, fy * pc[1] * sc + cy, pc[2]];
+        }
+        let xn = pc[0] / pc[2], yn = pc[1] / pc[2];
+        if (Math.abs(k1) > 1e-6) {
+          const r2 = xn*xn + yn*yn;
+          const sc = model === 'simple_divisional'
+            ? (1 - Math.sqrt(Math.max(0, 1 - 4*k1*r2))) / Math.max(2*k1*r2, 1e-7)
+            : (1 + k1 * r2 + k2 * r2 * r2);
+          xn *= sc; yn *= sc;
+        }
+        return [fx * xn + cx, fy * yn + cy, pc[2]];
+      }
 
       return {
-        fx, fy, cx, cy, R, tCam,
+        fx, fy, cx, cy, R, tCam, projectCamDir,
         projectEgo(x, yEgo, z=0) {
           const d = [x - tCam[0], yEgo - tCam[1], z - tCam[2]];
           const pc = matVec(R, d);
           if (pc[2] < 0.35) return null;
-          let xn = pc[0] / pc[2], yn = pc[1] / pc[2];
-          if (Math.abs(k1) > 1e-6) {
-            const r2 = xn*xn + yn*yn;
-            const sc = 1 + k1 * r2;
-            xn *= sc; yn *= sc;
-          }
-          return [fx * xn + cx, fy * yn + cy, pc[2]];
+          return projectCamDir(pc);
         }
       };
     }
@@ -594,7 +683,7 @@ INDEX_HTML = """<!DOCTYPE html>
       for (let yVal = -5.4; yVal <= 5.41; yVal += 1.8) {
         ctx.beginPath();
         let started = false;
-        for (let xVal = 4; xVal <= 50; xVal += 1.5) {
+        for (let xVal = 4; xVal <= 50; xVal += 1.2) {
           const uv = proj.projectEgo(xVal, yVal, 0);
           if (!uv) continue;
           if (!started) { ctx.moveTo(uv[0], uv[1]); started = true; }
@@ -605,7 +694,7 @@ INDEX_HTML = """<!DOCTYPE html>
       for (let xVal = 5; xVal <= 50; xVal += 5) {
         ctx.beginPath();
         let started = false;
-        for (let yVal = -5.4; yVal <= 5.41; yVal += 0.6) {
+        for (let yVal = -5.4; yVal <= 5.41; yVal += 0.4) {
           const uv = proj.projectEgo(xVal, yVal, 0);
           if (!uv) continue;
           if (!started) { ctx.moveTo(uv[0], uv[1]); started = true; }
@@ -615,24 +704,28 @@ INDEX_HTML = """<!DOCTYPE html>
       }
       ctx.restore();
 
-      const dFwd = [proj.R[0][0], proj.R[1][0], proj.R[2][0]];
-      if (dFwd[2] > 0.05) {
-        const uVp = proj.fx * (dFwd[0]/dFwd[2]) + proj.cx;
-        const vVp = proj.fy * (dFwd[1]/dFwd[2]) + proj.cy;
-        const uUp = [proj.R[0][2], proj.R[1][2], proj.R[2][2]];
-        const a = uUp[0]/proj.fx, b = uUp[1]/proj.fy, c = uUp[2] - a*proj.cx - b*proj.cy;
-        if (Math.abs(b) > 1e-6) {
-          const vL = -c / b, vR = -(a * state.width + c) / b;
-          ctx.save();
-          ctx.setLineDash([10, 8]);
-          ctx.strokeStyle = 'rgba(95, 225, 255, 0.85)';
-          ctx.lineWidth = 2;
-          ctx.beginPath(); ctx.moveTo(0, vL); ctx.lineTo(state.width, vR); ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.beginPath(); ctx.arc(uVp, vVp, 8, 0, Math.PI * 2); ctx.stroke();
-          ctx.restore();
-        }
+      // Curved / pinhole horizon & VP
+      ctx.save();
+      ctx.setLineDash([10, 8]);
+      ctx.strokeStyle = 'rgba(95, 225, 255, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      let hStarted = false;
+      for (let deg = 75; deg >= -75; deg -= 2.5) {
+        const az = deg * Math.PI / 180;
+        const pc = matVec(proj.R, [Math.cos(az), Math.sin(az), 0]);
+        const uv = proj.projectCamDir(pc);
+        if (!uv) continue;
+        if (!hStarted) { ctx.moveTo(uv[0], uv[1]); hStarted = true; }
+        else ctx.lineTo(uv[0], uv[1]);
       }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const vpUv = proj.projectCamDir([proj.R[0][0], proj.R[1][0], proj.R[2][0]]);
+      if (vpUv) {
+        ctx.beginPath(); ctx.arc(vpUv[0], vpUv[1], 8, 0, Math.PI * 2); ctx.stroke();
+      }
+      ctx.restore();
 
       const trajs = state.trajectories || [];
       for (let idx = trajs.length - 1; idx >= 0; idx--) {
@@ -725,18 +818,27 @@ INDEX_HTML = """<!DOCTYPE html>
     async function runAutoCalibration() {
       const btn = document.getElementById('runCalibBtn');
       btn.disabled = true;
-      const fileEl = document.getElementById('fileInput');
-      const nSel = (fileEl.files && fileEl.files.length) ? fileEl.files.length : 1;
-      statusText.textContent = `Calibrating (${nSel} input${nSel > 1 ? 's' : ''})...`;
+      statusText.textContent = 'Calibrating...';
       try {
         const fd = new FormData();
+        const fileEl = document.getElementById('fileInput');
         if (fileEl.files && fileEl.files.length > 0) {
           for (const f of fileEl.files) fd.append('images', f);
         } else {
           fd.append('sample_name', document.getElementById('sampleSelect').value);
         }
-        fd.append('max_frames', document.getElementById('slMaxF').value);
+        const evalEl = document.getElementById('evalFileInput');
+        if (evalEl.files && evalEl.files.length > 0) {
+          for (const f of evalEl.files) fd.append('eval_images', f);
+        }
+        fd.append('holdout_frames', document.getElementById('slHold').value);
         fd.append('camera_model', document.getElementById('camModelSelect').value);
+        const cxTxt = document.getElementById('optCx').value.trim();
+        const cyTxt = document.getElementById('optCy').value.trim();
+        if (cxTxt && cyTxt) {
+          fd.append('optical_center_x', cxTxt);
+          fd.append('optical_center_y', cyTxt);
+        }
         fd.append('longitudinal_offset_m', state.params.lon.toString());
         fd.append('preset', document.getElementById('presetSelect').value);
         const customTxt = document.getElementById('customTrajInput').value.trim();
@@ -747,9 +849,7 @@ INDEX_HTML = """<!DOCTYPE html>
         const data = await res.json();
 
         state.calibJson = data.calibration;
-        state.serverOverlayUrl = data.server_overlay_data_url;
         state.trajectories = data.trajectories;
-        state.laneSegments = data.lane_segments || [];
 
         const intr = data.calibration.intrinsics;
         const extr = data.calibration.extrinsics;
@@ -759,6 +859,8 @@ INDEX_HTML = """<!DOCTYPE html>
         state.height = intr.height;
         state.params = {
           hfov: intr.hfov_deg,
+          cx: intr.cx,
+          cy: intr.cy,
           height: extr.height_m,
           pitch: extr.pitch_down_deg,
           yaw: extr.yaw_left_deg,
@@ -766,25 +868,35 @@ INDEX_HTML = """<!DOCTYPE html>
           lat: extr.lateral_offset_m,
           lon: extr.longitudinal_offset_m,
           k1: intr.k1 || 0,
+          k2: intr.k2 || 0,
           model: intr.distortion_model
         };
         syncSlidersFromState();
 
         const nUsed = data.num_frames_used || 1;
         const repIdx = (data.representative_index || 0) + 1;
-        document.getElementById('mFrames').textContent = nUsed > 1 ? `${nUsed}장 합의 (#${repIdx})` : `1장 단일`;
+        document.getElementById('mFrames').textContent = `${intr.distortion_model} · ${nUsed}장 합의`;
         document.getElementById('repTitle').textContent = `대표 프레임 예시 오버레이 [${repIdx}/${nUsed} · ${data.representative_label || ''}]`;
         document.getElementById('mFov').textContent = `${intr.hfov_deg.toFixed(1)}° / ${intr.vfov_deg.toFixed(1)}°`;
-        document.getElementById('mFocal').textContent = `${intr.fx.toFixed(0)}, ${intr.fy.toFixed(0)} px`;
-        document.getElementById('mHeight').textContent = `${extr.height_m.toFixed(3)} m`;
-        document.getElementById('mPose').textContent = `${extr.pitch_down_deg.toFixed(1)}° / ${extr.roll_deg.toFixed(1)}° / ${extr.yaw_left_deg.toFixed(1)}°`;
-        document.getElementById('mLane').textContent = `${extr.lateral_offset_m >= 0 ? '+' : ''}${extr.lateral_offset_m.toFixed(2)}m / ${diag.estimated_lane_width_m ? diag.estimated_lane_width_m.toFixed(2)+'m' : '—'}`;
-        document.getElementById('mConf').textContent = `${(diag.overall_confidence * 100).toFixed(0)}% (${diag.road_plane_inlier_count} pts)`;
+        document.getElementById('mFocal').textContent = `f=${intr.fx.toFixed(0)} / c=(${intr.cx.toFixed(0)},${intr.cy.toFixed(0)})`;
+        document.getElementById('mPose').textContent = `${extr.height_m.toFixed(2)}m · ${extr.pitch_down_deg.toFixed(1)}°/${extr.roll_deg.toFixed(1)}°/${extr.yaw_left_deg.toFixed(1)}°`;
+
+        const he = data.heldout_evaluation;
+        if (he && he.center_region && he.center_region.mean_px !== null) {
+          document.getElementById('mHoldCenter').textContent = `${he.center_region.mean_px.toFixed(2)} px (${he.center_region.mean_pct_width.toFixed(2)}%W)`;
+        } else {
+          document.getElementById('mHoldCenter').textContent = '미지정 (검증 프레임 추가)';
+        }
+        if (he && he.edge_region && he.edge_region.mean_px !== null) {
+          document.getElementById('mHoldEdge').textContent = `${he.edge_region.mean_px.toFixed(2)} px (${he.edge_region.mean_pct_width.toFixed(2)}%W)`;
+        } else {
+          document.getElementById('mHoldEdge').textContent = '미지정 (검증 프레임 추가)';
+        }
 
         document.getElementById('bevImg').src = data.bev_topview_data_url;
         state.img.onload = () => renderCanvas();
         state.img.src = data.input_data_url;
-        statusText.textContent = nUsed > 1 ? `Consensus Complete (${nUsed} frames)` : 'Calibration Complete';
+        statusText.textContent = he ? `Complete (${nUsed} calib + ${he.num_heldout_frames} held-out)` : `Complete (${nUsed} frames)`;
       } catch (err) {
         statusText.textContent = 'Error: ' + err.message;
       } finally {

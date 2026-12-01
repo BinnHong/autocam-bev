@@ -226,3 +226,128 @@ def test_variable_frame_loader_and_multiframe_consensus(tmp_path: Path):
     assert math.isclose(loaded_calib.intrinsics.hfov_deg, calib_check_fov := loaded_calib.intrinsics.hfov_deg)
     assert 45.0 <= calib_check_fov <= 125.0
 
+
+def test_ftheta_and_measured_optical_center_exact_inverse():
+    intr = CameraIntrinsics.from_fov(
+        width=1920,
+        height=1080,
+        hfov_deg=126.0,
+        cx=992.5,
+        cy=508.0,
+        distortion_model="f_theta",
+        k1=-0.018,
+        k2=0.003,
+    )
+    assert math.isclose(intr.hfov_deg, 126.0, abs_tol=1e-4)
+    assert intr.needs_wide_or_center_rectification
+
+    extr = CameraExtrinsics(
+        height_m=1.42,
+        lateral_offset_m=0.08,
+        longitudinal_offset_m=1.50,
+        pitch_down_deg=3.8,
+        roll_deg=-1.1,
+        yaw_left_deg=1.4,
+    )
+    calib = CalibrationResult(intrinsics=intr, extrinsics=extr)
+
+    # Test both central corridor and extreme wide-angle peripheral ground points
+    xy_gt = np.array(
+        [
+            [8.0, 0.0],
+            [25.0, 0.5],
+            [5.5, 5.8],   # ~47 deg lateral wide-angle periphery
+            [5.5, -6.2],  # ~49 deg lateral wide-angle periphery
+            [12.0, 9.5],
+        ],
+        dtype=np.float64,
+    )
+    uv, depth, valid = calib.project_bev_xy_to_image(xy_gt, z_ego=0.0)
+    assert np.all(valid)
+    xyz_rec, val_u = calib.unproject_image_to_ground(uv, z_ego=0.0)
+    assert np.all(val_u)
+    assert np.allclose(xyz_rec[:, :2], xy_gt, atol=1e-4)
+
+
+def test_ftheta_multiframe_with_heldout_center_edge_report(tmp_path: Path):
+    import cv2
+    from autocam_bev.cli import main as cli_main
+    from autocam_bev.evaluation import evaluate_heldout_with_gt
+
+    sample_a = Path("/home/antigravity/auto_cam_calib/samples/highway_dashcam.jpg")
+    if not sample_a.exists():
+        pytest.skip("Sample driving photo not present")
+
+    src = cv2.imread(str(sample_a))
+    h_s, w_s = src.shape[:2]
+    src_intr = CameraIntrinsics.from_fov(w_s, h_s, hfov_deg=62.0, distortion_model="pinhole")
+
+    # Synthesize a wide-angle F-theta camera with shifted measured optical center (cx, cy)
+    w_ft, h_ft = 1280, 720
+    cx_meas, cy_meas = 668.0, 336.0
+    gt_ft_intr = CameraIntrinsics.from_fov(
+        w_ft, h_ft, hfov_deg=60.0, cx=cx_meas, cy=cy_meas, distortion_model="f_theta", k1=-0.012
+    )
+    uu, vv = np.meshgrid(np.arange(w_ft, dtype=np.float64), np.arange(h_ft, dtype=np.float64))
+    rays = gt_ft_intr.pixel_to_ray(np.stack([uu, vv], axis=-1), normalize=True)
+    uv_src, _ = src_intr.cam_to_pixel(rays)
+    ft_frame1 = cv2.remap(
+        src,
+        uv_src[..., 0].astype(np.float32),
+        uv_src[..., 1].astype(np.float32),
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    ft_frame2 = np.clip(ft_frame1.astype(np.int16) + 5, 0, 255).astype(np.uint8)
+    ft_holdout = np.clip(ft_frame1.astype(np.int16) - 5, 0, 255).astype(np.uint8)
+
+    c1 = tmp_path / "calib_1.jpg"
+    c2 = tmp_path / "calib_2.jpg"
+    ho = tmp_path / "heldout_3.jpg"
+    cv2.imwrite(str(c1), ft_frame1)
+    cv2.imwrite(str(c2), ft_frame2)
+    cv2.imwrite(str(ho), ft_holdout)
+
+    out_dir = tmp_path / "ftheta_out"
+    rc = cli_main(
+        [
+            "-i",
+            str(c1),
+            str(c2),
+            "--eval-image",
+            str(ho),
+            "--camera-model",
+            "f_theta",
+            "--optical-center",
+            str(cx_meas),
+            str(cy_meas),
+            "--speed-preset",
+            "fast",
+            "--output-dir",
+            str(out_dir),
+            "--output-prefix",
+            "ftheta_rig",
+        ]
+    )
+    assert rc == 0
+
+    calib = CalibrationResult.load_json(str(out_dir / "ftheta_rig_calibration.json"))
+    assert calib.intrinsics.distortion_model == "f_theta"
+    assert math.isclose(calib.intrinsics.cx, cx_meas, abs_tol=1e-4)
+    assert math.isclose(calib.intrinsics.cy, cy_meas, abs_tol=1e-4)
+    assert calib.diagnostics.principal_point_source == "measured_locked"
+    assert calib.diagnostics.wide_angle_rectified_pass is True
+
+    ho_rep = calib.diagnostics.heldout_reprojection
+    assert ho_rep is not None
+    assert ho_rep["num_heldout_frames"] == 1
+    assert "center_region" in ho_rep and "edge_region" in ho_rep
+
+    # Also verify Ground-Truth held-out Center vs. Edge evaluator directly
+    gt_cal = CalibrationResult(intrinsics=gt_ft_intr, extrinsics=calib.extrinsics)
+    gt_eval = evaluate_heldout_with_gt(calib, [gt_cal], heldout_labels=["heldout_gt_01"])
+    assert gt_eval.center.num_points > 10
+    assert gt_eval.edge.num_points > 10
+    assert gt_eval.center.mean_px is not None and gt_eval.edge.mean_px is not None
+
+

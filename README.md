@@ -1,6 +1,6 @@
-# AutoCam-BEV: 가변 프레임(1~N장 / 영상) 자동 카메라 캘리브레이션 & E2E (Alpamayo) 2D 경로 오버레이 시스템
+# AutoCam-BEV: 광각 F-theta & 가변 프레임(1~N장 / 영상) 자동 카메라 캘리브레이션 & E2E (Alpamayo) 2D 경로 오버레이 시스템
 
-단 한 장 또는 연속된 여러 장(`1~N`장 가변 프레임 / 주행 영상)의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 입력으로부터 **고정된 카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, 렌즈 왜곡 $k_1$) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$)를 자동으로 추론·합의하여 `calibration.json`으로 출력하고, **NVIDIA Alpamayo** 등 End-to-End 자율주행 모델이 생성하는 **2차원 탑뷰(BEV) 경로** `(x_i, y_i, yaw_i)`를 대표 프레임 위에 정밀 투영한 **검증용 예시 오버레이 사진(`_example_overlay.jpg`)** 을 생성하는 파이프라인입니다.
+단 한 장 또는 연속된 여러 장(`1~N`장 가변 프레임 / 주행 영상)의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 입력으로부터 **고정된 카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, **실측 광학 중심 $(c_x, c_y)$ 고정**, 방사·나눗셈·**F-theta 등거리/다항식 왜곡** $k_1 \dots k_4$) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$)를 자동으로 추론·합의하여 `calibration.json`으로 출력하고, **보정에 쓰지 않은(Held-out) 프레임에서 화면 중앙(Center)과 가장자리(Edge)의 재투영 오차를 분리 보고**한 뒤 **NVIDIA Alpamayo** 2차원 탑뷰(BEV) 경로 검증용 예시 사진(`_example_overlay.jpg`)을 생성합니다.
 
 ---
 
@@ -37,6 +37,13 @@ R_{\text{ego}\to\text{cam}} = R_z(\phi_{\text{roll}})\, R_x(-\alpha_{\text{pitch
 
 ```math
 \mathbf{p}_{\text{cam}, i} = R_{\text{ego}\to\text{cam}} \left( \begin{bmatrix} x_i \\ y_i \\ 0 \end{bmatrix} - \mathbf{t}_{\text{cam}}^{\text{ego}} \right), \qquad \begin{bmatrix} u_i \\ v_i \end{bmatrix} = \pi_{K, k_1}(\mathbf{p}_{\text{cam}, i})
+```
+
+4. **광각 F-theta 렌즈 모델 (`--camera-model f_theta`) 및 실측 광학 중심 `(c_x, c_y)` 정식화**
+   - 입사각 $\theta = \operatorname{atan2}(\sqrt{X_c^2 + Y_c^2},\, Z_c)$ 에 대해 등거리/다항식 F-theta 투영($k_1 = \dots = k_4 = 0$ 일 때 순수 등거리 $r_{\text{px}} = f\theta$) 및 실측 광학 중심 $(c_x, c_y)$ 고정 보정을 지원합니다:
+
+```math
+\theta_d(\theta) = \theta\left(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8\right), \qquad u = f_x\,\theta_d\frac{X_c}{\sqrt{X_c^2 + Y_c^2}} + c_x, \qquad v = f_y\,\theta_d\frac{Y_c}{\sqrt{X_c^2 + Y_c^2}} + c_y
 ```
 
 ---
@@ -88,6 +95,27 @@ R_{\text{ego}\to\text{cam}} = R_z(\phi_{\text{roll}})\, R_x(-\alpha_{\text{pitch
 .venv/bin/python benchmarks/evaluate_datasets.py
 ```
 
+### 3.2 광각 F-theta & 실측 광학 중심 다중 프레임 보정 — 미사용(Held-out) 프레임 중앙 vs 가장자리 오차 검증
+
+보정에 사용한 프레임과 **완전히 분리된 미사용 검증 프레임(Held-out frame)** 위에서 화면 대각 반경 절반($R_{\text{half}} = \frac{1}{2}\sqrt{W^2 + H^2}$) 대비 정규화 반경 $\rho(u,v) < 0.50$ 인 **화면 중앙(Center)** 과 $\rho(u,v) \ge 0.50$ 인 **화면 가장자리(Edge / Periphery)** 의 3D→2D 재투영 오차를 각각 측정한 절제 실험(Ablation) 결과입니다.
+
+| 검증 시나리오 (보정 프레임 → 미사용 검증 프레임) | 보정 설정 | **미사용 중앙 오차 (Center)** | **미사용 가장자리 오차 (Edge)** | **전체 평균 오차 (Overall)** | 가장자리/중앙 비율 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **광각 F-theta 리그** (`1600×1000`, `HFoV 85°`, 비대칭 광학중심 `845, 460`)<br>보정 2장(`400, 401`) → **미사용 `402`** | `pinhole` + 자동 광학중심 (기본) | 115.55 px (7.22%W) | 210.56 px (13.16%W) | 159.32 px (9.96%W) | 1.82× |
+| 〃 | `pinhole` + **실측 광학중심 고정** | 58.12 px (3.63%W, **-49.7%↓**) | 256.92 px (16.06%W) | 149.70 px (9.36%W) | 4.42× |
+| 〃 | **`f_theta` + 실측 광학중심 고정** | **46.34 px (2.90%W, -59.9%↓)** | **60.09 px (3.76%W, -71.5%↓)** | **52.67 px (3.29%W, -66.9%↓)** | **1.30×** |
+| **KITTI 64ch-LiDAR 실측 리그** (`1242×375`, 비대칭 광학중심 `609.6, 172.9`)<br>보정 2장(`000001, 000002`) → **미사용 `000008`** | `pinhole` + 자동 광학중심 | 20.34 px (1.64%W) | 68.10 px (5.48%W) | 41.40 px (3.33%W) | 3.35× |
+| 〃 | **`pinhole` + 실측 광학중심 고정** | **13.67 px (1.10%W, -32.8%↓)** | **38.28 px (3.08%W, -43.8%↓)** | **24.52 px (1.97%W, -40.8%↓)** | **2.80×** |
+
+> **핵심 분석**:
+> 1. **실측 광학 중심 `(cx, cy)` 지정 효과**: 센서 크롭이나 렌즈 조립 편차로 광학 중심이 영상 중앙(`W/2, H/2`)에서 벗어난 카메라에서 실측 광학 중심을 고정 정렬하면 화면 중앙 오차가 **33% ~ 50% 즉시 감소**합니다.
+> 2. **F-theta 모델 결합 효과**: 실측 광학 중심만 지정하고 `pinhole`을 유지하면 주변부에서 $\tan\theta$ 발산으로 인해 가장자리/중앙 오차 비율이 `4.42×`까지 치솟지만, **`f_theta` 렌즈 모델과 정류(Rectification) 보정을 함께 적용하면 미사용 프레임의 가장자리 오차가 `210.56 px → 60.09 px (-71.5%↓)`로 급감**하며 가장자리/중앙 비율이 **`1.30×`** 로 균일해집니다.
+
+미사용 프레임 중앙/가장자리 벤치마크 재현 명령어:
+```bash
+PYTHONPATH=. .venv/bin/python benchmarks/evaluate_wide_angle_heldout.py
+```
+
 ---
 
 ## 4. 연산 속도 및 측정 하드웨어 사양 (Latency Profile)
@@ -125,18 +153,21 @@ R_{\text{ego}\to\text{cam}} = R_z(\phi_{\text{roll}})\, R_x(-\alpha_{\text{pitch
 ```text
 autocam-bev/
 ├── autocam_bev/
-│   ├── camera_model.py        # CameraIntrinsics, CameraExtrinsics, ISO-8855 <-> OpenCV 투영/역투영/호모그래피
-│   ├── calibrator.py          # GeoCalib + MoGe-2 단일 패스 노면 RANSAC + 양측 수렴 차선 VP/BEV 추론 엔진
+│   ├── camera_model.py        # Pinhole / Radial / Divisional / F-theta 렌즈 투영·역투영 및 광학 중심 정류 기하
+│   ├── calibrator.py          # 실측 광학 중심 정렬 + F-theta 정류 + GeoCalib/MoGe-2 다중 프레임 합의 엔진
+│   ├── evaluation.py          # 보정 미사용(Held-out) 프레임 화면 중앙(Center) vs 가장자리(Edge) 재투영 오차 평가기
 │   ├── trajectory.py          # Alpamayo (x,y,yaw) / (accel,curvature) 롤아웃 및 다중 경로 로더
-│   ├── overlay.py             # 3D 깊이 차폐 AR 주행 카펫, 거리 그리드, IPM 탑뷰, 2x2 진단 시트 렌더러
-│   ├── cli.py                 # 커맨드라인 인터페이스 (autocam-bev, --speed-preset 지원)
-│   └── webapp.py              # FastAPI 기반 웹 스튜디오 (60fps 실시간 파라미터 슬라이더 & REST API)
+│   ├── overlay.py             # F-theta 곡면 수평선, 3D 깊이 차폐 AR 주행 카펫, IPM 탑뷰, 2x2 진단 렌더러
+│   ├── cli.py                 # 커맨드라인 인터페이스 (--camera-model f_theta, --optical-center, --eval-image 지원)
+│   └── webapp.py              # FastAPI 웹 스튜디오 (F-theta / 광학 중심 / 미사용 프레임 중앙·가장자리 오차 대시보드)
 ├── benchmarks/
-│   ├── evaluate_datasets.py   # Cityscapes / nuScenes / KITTI / KITScenes 정량 평가 및 속도 프로파일러
-│   └── benchmark_results.json # 12개 실주행 씬 및 프리셋별 지연 시간 측정 원시 데이터
+│   ├── evaluate_datasets.py           # Cityscapes / nuScenes / KITTI / KITScenes 단일 프레임 정량 벤치마크
+│   ├── evaluate_wide_angle_heldout.py # 광각 F-theta & 실측 광학 중심 다중 프레임 보정 -> 미사용 프레임 중앙/가장자리 평가
+│   ├── benchmark_results.json         # 12개 실주행 씬 및 프리셋별 지연 시간 원시 데이터
+│   └── wide_angle_heldout_results.json# 미사용(Held-out) 프레임 중앙 vs 가장자리 절제 실험(Ablation) 결과
 ├── samples/                   # 테스트용 전방 주행 영상 샘플 3종
 ├── outputs/                   # 추론된 JSON 캘리브레이션, 오버레이, 탑뷰 BEV, 벤치마크 비교 이미지
-└── tests/                     # 기하 역투영 정합성, 소실점 Yaw 복원, Alpamayo 롤아웃, E2E 추론 테스트
+└── tests/                     # F-theta 역투영 정합성, 광학 중심 고정, 미사용 프레임 중앙/가장자리 오차 테스트
 ```
 
 ---
@@ -151,33 +182,38 @@ bash setup_env.sh
 ```
 > `setup_env.sh`가 NVIDIA GPU(`nvidia-smi`) 유무를 자동 감지하여 CUDA 또는 CPU용 PyTorch를 설치하고, `third_party/` 하위에 `GeoCalib` 및 `MoGe-2`를 클론·연동합니다.
 
-### 1) CLI 실행 — 가변 프레임(1~N장 / 폴더 / 영상) → 파라미터 JSON + 예시 사진 생성
+### 1) CLI 실행 — 가변 프레임 보정 + 광각 F-theta / 실측 광학 중심 + 미사용 프레임 오차 보고
 
-연속 프레임 주행 입력에서 카메라의 내부·외부 설치 파라미터는 변하지 않으므로, 파이프라인은 **가변 개수의 프레임을 받아 가중 중앙값 합의(Weighted-Median Consensus)로 고정 파라미터(`_calibration.json`)를 산출**하고, 노면·차선 가시성이 가장 높은 대표 프레임에 **검증용 예시 오버레이 사진(`_example_overlay.jpg`)** 1장을 생성한 뒤 종료합니다.
+연속 프레임 주행 입력에서 카메라의 내부·외부 설치 파라미터는 변하지 않으므로, 파이프라인은 **가변 개수의 프레임을 받아 가중 중앙값 합의로 고정 파라미터(`_calibration.json`)를 산출**하고, 보정에 쓰지 않은 프레임(`--eval-image` 또는 `--holdout-frames`)이 주어지면 **화면 중앙(Center)과 가장자리(Edge)의 재투영 오차를 각각 측정·보고**한 뒤 대표 프레임 **검증용 예시 사진(`_example_overlay.jpg`)** 을 생성합니다.
 
 ```bash
-# (A) 단일 이미지(N=1) 입력
+# (A) 광각 F-theta 렌즈 + 실측 광학 중심(cx, cy) 다중 프레임 보정 + 미사용(Held-out) 프레임 중앙/가장자리 오차 보고
+.venv/bin/autocam-bev \
+  -i calib_01.jpg calib_02.jpg calib_03.jpg \
+  --eval-image heldout_04.jpg heldout_05.jpg \
+  --camera-model f_theta \
+  --optical-center 974.5 542.0 \
+  --output-prefix wide_front_cam \
+  --output-dir outputs
+
+# (B) 주행 영상(.mp4) 입력 시 보정 프레임(6장)과 미사용 검증 프레임(2장) 자동 분리 평가
+.venv/bin/autocam-bev \
+  --video driving_clip.mp4 \
+  --max-frames 6 \
+  --holdout-frames 2 \
+  --camera-model f_theta \
+  --optical-center 974.5 542.0 \
+  --output-dir outputs
+
+# (C) 표준 단일 이미지(N=1) 빠른 실행
 .venv/bin/autocam-bev \
   -i samples/highway_dashcam.jpg \
   --preset multimodal_highway \
   --output-dir outputs
-
-# (B) 가변 다중 프레임(N장) 입력 -> 이상치 프레임 제거 및 공유 화각/자세 합의
-.venv/bin/autocam-bev \
-  -i frame_001.jpg frame_002.jpg frame_003.jpg frame_004.jpg \
-  --output-prefix my_front_cam \
-  --output-dir outputs
-
-# (C) 주행 영상(.mp4) 또는 프레임 폴더 입력 (--max-frames 개수만큼 균등 자동 샘플링)
-.venv/bin/autocam-bev \
-  --video driving_clip.mp4 \
-  --max-frames 6 \
-  --speed-preset balanced \
-  --output-dir outputs
 ```
-> IPM 탑뷰(`_bev_topview.jpg`) 및 2x2 기하 진단 시트(`_diagnostic_2x2.jpg`)까지 함께 저장하려면 `--save-diagnostics` 플래그를 추가합니다.
+> Ground-Truth 캘리브레이션 또는 3D-2D 대응점 JSON이 있는 경우 `--eval-gt-json gt_heldout.json`을 넘기면 절대 3D→2D 픽셀 재투영 오차를 중앙(`rho < 0.50`) / 가장자리(`rho >= 0.50`)별로 계산해 콘솔과 `_calibration.json` 내 `diagnostics.heldout_reprojection`에 기록합니다.
 
-### 2) Python API 사용 예시 (N-프레임 파라미터 추론 후 실시간 루프 재사용)
+### 2) Python API 사용 예시 (F-theta + 실측 광학 중심 보정 및 미사용 프레임 평가)
 ```python
 import cv2
 import numpy as np
@@ -185,31 +221,39 @@ from autocam_bev import (
     AutoCameraCalibrator,
     CalibrationResult,
     Trajectory2D,
+    evaluate_heldout_frames_self_supervised,
+    evaluate_heldout_with_gt,
     load_calibration_frames,
     render_trajectory_overlay,
+    split_calibration_and_heldout_frames,
 )
 
-# [1단계: 최초 1회] 1~N장 이미지 또는 영상에서 고정 캘리브레이션 추론 및 예시 사진 저장
-frames_bgr, _ = load_calibration_frames(
-    image_paths=["samples/highway_dashcam.jpg"],  # 또는 video_path="clip.mp4", max_frames=6
+# [1단계: 최초 1회] 다중 프레임 로드 -> 보정용 / 검증용(미사용) 프레임 분리
+all_frames, all_labels = load_calibration_frames(image_paths=["f1.jpg", "f2.jpg", "f3.jpg", "f4.jpg"])
+calib_frames, _, heldout_frames, heldout_labels = split_calibration_and_heldout_frames(
+    all_frames, all_labels, holdout_count=1
 )
+
 calibrator = AutoCameraCalibrator()
-report = calibrator.calibrate_frames(frames_bgr)
-
-report.calibration.save_json("calibration.json")
-xy_bev = np.column_stack([np.linspace(3.0, 55.0, 64), np.zeros(64)])
-traj = Trajectory2D(xy=xy_bev, label="alpamayo_pred")
-
-example_img = render_trajectory_overlay(
-    report.representative_frame_bgr,
-    report.calibration,
-    [traj],
-    scene_depth_m=report.representative_artifacts.depth_map_m,
+report = calibrator.calibrate_frames(
+    calib_frames,
+    camera_model="f_theta",             # 광각 등거리/다항식 F-theta 렌즈 모델
+    principal_point_xy=(974.5, 542.0),  # 실측 광학 중심 (cx, cy) 픽셀 좌표 고정
 )
-cv2.imwrite("example_overlay.jpg", example_img)
 
-# [2단계: 매 프레임 실시간 주행 루프] 저장된 고정 파라미터만 로드하여 고속 투영 (0.075ms / 13,388 FPS)
+# 보정에 쓰지 않은 프레임에서 화면 중앙(Center) vs 가장자리(Edge) 재투영 오차 각각 계산
+heldout_eval = evaluate_heldout_frames_self_supervised(
+    report.calibration, heldout_frames, heldout_labels=heldout_labels
+)
+print("중앙 재투영 오차(px):", heldout_eval.center.mean_px)
+print("가장자리 재투영 오차(px):", heldout_eval.edge.mean_px)
+
+report.calibration.diagnostics.heldout_reprojection = heldout_eval.to_dict()
+report.calibration.save_json("calibration.json")
+
+# [2단계: 매 프레임 실시간 주행 루프] 저장된 고정 F-theta 파라미터만 로드하여 고속 투영
 locked_calib = CalibrationResult.load_json("calibration.json")
+xy_bev = np.column_stack([np.linspace(3.0, 55.0, 64), np.zeros(64)])
 uv_pixels, depth_m, valid_mask = locked_calib.project_bev_xy_to_image(xy_bev)
 ```
 
@@ -217,7 +261,7 @@ uv_pixels, depth_m, valid_mask = locked_calib.project_bev_xy_to_image(xy_bev)
 ```bash
 .venv/bin/uvicorn autocam_bev.webapp:app --host 127.0.0.1 --port 8000
 ```
-브라우저에서 `http://127.0.0.1:8000` 접속 시 **1~N장 다중 사진 또는 `.mp4` 주행 영상 업로드**, 다중 프레임 합의 캘리브레이션, 60fps 파라미터 슬라이더 미세조정, `camera_calibration.json` 및 `example_overlay.jpg` 즉시 다운로드를 사용할 수 있습니다.
+브라우저에서 `http://127.0.0.1:8000` 접속 시 **F-theta 렌즈 모델 선택**, **실측 광학 중심 `(cx, cy)` 지정**, **보정 미사용(Held-out) 프레임 중앙/가장자리 오차 측정**, 60fps 실시간 곡면 투영 슬라이더 및 JSON/예시 사진 저장을 바로 사용할 수 있습니다.
 
 ---
 
