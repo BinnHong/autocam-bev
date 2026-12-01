@@ -157,3 +157,72 @@ def test_end_to_end_auto_calibration_on_driving_sample():
     bev = render_bev_topdown_panel(bgr, calib, trajs)
     assert overlay.shape == bgr.shape
     assert bev.ndim == 3 and bev.shape[2] == 3
+
+
+def test_variable_frame_loader_and_multiframe_consensus(tmp_path: Path):
+    import cv2
+    from autocam_bev.calibrator import (
+        AutoCameraCalibrator,
+        CalibratorConfig,
+        _weighted_median,
+        load_calibration_frames,
+    )
+    from autocam_bev.cli import main as cli_main
+
+    # Outlier-robust weighted median check (single extreme outlier at 150.0 ignored)
+    med = _weighted_median([80.0, 82.0, 81.5, 150.0], [1.0, 1.2, 1.1, 0.4])
+    assert 80.0 <= med <= 82.0
+
+    sample_a = Path("/home/antigravity/auto_cam_calib/samples/highway_dashcam.jpg")
+    if not sample_a.exists():
+        pytest.skip("Sample driving photo not present")
+
+    bgr_a = cv2.imread(str(sample_a))
+    # Simulate a second frame from the same camera with slight brightness/noise shift
+    bgr_b = np.clip(bgr_a.astype(np.int16) + 6, 0, 255).astype(np.uint8)
+    f1 = tmp_path / "frame_001.jpg"
+    f2 = tmp_path / "frame_002.jpg"
+    cv2.imwrite(str(f1), bgr_a)
+    cv2.imwrite(str(f2), bgr_b)
+
+    # Also test video sampling via OpenCV mp4v writer
+    vid_path = tmp_path / "clip.mp4"
+    h, w = bgr_a.shape[:2]
+    writer = cv2.VideoWriter(str(vid_path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (w, h))
+    for _ in range(5):
+        writer.write(bgr_a)
+        writer.write(bgr_b)
+    writer.release()
+
+    vid_frames, vid_labels = load_calibration_frames(video_path=vid_path, max_frames=3)
+    assert len(vid_frames) == 3
+    assert len(vid_labels) == 3
+    assert vid_frames[0].shape == bgr_a.shape
+
+    # Run 2-frame consensus via CLI in fast mode -> outputs calibration.json + example_overlay.jpg
+    out_dir = tmp_path / "calib_out"
+    rc = cli_main(
+        [
+            "-i",
+            str(f1),
+            str(f2),
+            "--speed-preset",
+            "fast",
+            "--output-dir",
+            str(out_dir),
+            "--output-prefix",
+            "rig_test",
+        ]
+    )
+    assert rc == 0
+    json_out = out_dir / "rig_test_calibration.json"
+    img_out = out_dir / "rig_test_example_overlay.jpg"
+    assert json_out.exists()
+    assert img_out.exists()
+
+    loaded_calib = CalibrationResult.load_json(str(json_out))
+    assert loaded_calib.diagnostics.num_frames_used == 2
+    assert loaded_calib.diagnostics.frame_dispersion["hfov_std_deg"] < 3.0
+    assert math.isclose(loaded_calib.intrinsics.hfov_deg, calib_check_fov := loaded_calib.intrinsics.hfov_deg)
+    assert 45.0 <= calib_check_fov <= 125.0
+

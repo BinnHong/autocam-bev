@@ -1,6 +1,6 @@
-# AutoCam-BEV: 단일 전방 사진 기반 자동 카메라 캘리브레이션 & E2E (Alpamayo) 2D 경로 오버레이 시스템
+# AutoCam-BEV: 가변 프레임(1~N장 / 영상) 자동 카메라 캘리브레이션 & E2E (Alpamayo) 2D 경로 오버레이 시스템
 
-단 한 장의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 사진으로부터 **카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, 렌즈 왜곡 $k_1$) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$)를 자동으로 추론하고, **NVIDIA Alpamayo** 등 End-to-End 자율주행 모델이 출력하는 **2차원 탑뷰(BEV) 경로** `(x_i, y_i, yaw_i)`를 원근·왜곡·3D 전경 차폐(본네트/대시보드/선행차량)까지 반영하여 사진 위에 정밀 오버레이하는 시스템입니다.
+단 한 장 또는 연속된 여러 장(`1~N`장 가변 프레임 / 주행 영상)의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 입력으로부터 **고정된 카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, 렌즈 왜곡 $k_1$) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$)를 자동으로 추론·합의하여 `calibration.json`으로 출력하고, **NVIDIA Alpamayo** 등 End-to-End 자율주행 모델이 생성하는 **2차원 탑뷰(BEV) 경로** `(x_i, y_i, yaw_i)`를 대표 프레임 위에 정밀 투영한 **검증용 예시 오버레이 사진(`_example_overlay.jpg`)** 을 생성하는 파이프라인입니다.
 
 ---
 
@@ -151,51 +151,73 @@ bash setup_env.sh
 ```
 > `setup_env.sh`가 NVIDIA GPU(`nvidia-smi`) 유무를 자동 감지하여 CUDA 또는 CPU용 PyTorch를 설치하고, `third_party/` 하위에 `GeoCalib` 및 `MoGe-2`를 클론·연동합니다.
 
-### 1) CLI 실행 (단일 이미지 자동 캘리브레이션 + 경로 오버레이 생성)
+### 1) CLI 실행 — 가변 프레임(1~N장 / 폴더 / 영상) → 파라미터 JSON + 예시 사진 생성
+
+연속 프레임 주행 입력에서 카메라의 내부·외부 설치 파라미터는 변하지 않으므로, 파이프라인은 **가변 개수의 프레임을 받아 가중 중앙값 합의(Weighted-Median Consensus)로 고정 파라미터(`_calibration.json`)를 산출**하고, 노면·차선 가시성이 가장 높은 대표 프레임에 **검증용 예시 오버레이 사진(`_example_overlay.jpg`)** 1장을 생성한 뒤 종료합니다.
+
 ```bash
+# (A) 단일 이미지(N=1) 입력
 .venv/bin/autocam-bev \
-  --image samples/highway_dashcam.jpg \
+  -i samples/highway_dashcam.jpg \
   --preset multimodal_highway \
+  --output-dir outputs
+
+# (B) 가변 다중 프레임(N장) 입력 -> 이상치 프레임 제거 및 공유 화각/자세 합의
+.venv/bin/autocam-bev \
+  -i frame_001.jpg frame_002.jpg frame_003.jpg frame_004.jpg \
+  --output-prefix my_front_cam \
+  --output-dir outputs
+
+# (C) 주행 영상(.mp4) 또는 프레임 폴더 입력 (--max-frames 개수만큼 균등 자동 샘플링)
+.venv/bin/autocam-bev \
+  --video driving_clip.mp4 \
+  --max-frames 6 \
   --speed-preset balanced \
   --output-dir outputs
 ```
+> IPM 탑뷰(`_bev_topview.jpg`) 및 2x2 기하 진단 시트(`_diagnostic_2x2.jpg`)까지 함께 저장하려면 `--save-diagnostics` 플래그를 추가합니다.
 
-커스텀 Alpamayo / E2E 2D 경로 파일(`.json`, `.csv`, `.npy`) 오버레이:
-```bash
-.venv/bin/autocam-bev \
-  --image path/to/front_photo.jpg \
-  --trajectory path/to/alpamayo_traj.json \
-  --camera-model simple_radial \
-  --longitudinal-offset 1.65 \
-  --output-dir outputs
-```
-
-### 2) Python API 사용 예시
+### 2) Python API 사용 예시 (N-프레임 파라미터 추론 후 실시간 루프 재사용)
 ```python
 import cv2
 import numpy as np
-from autocam_bev import AutoCameraCalibrator, Trajectory2D, render_trajectory_overlay
+from autocam_bev import (
+    AutoCameraCalibrator,
+    CalibrationResult,
+    Trajectory2D,
+    load_calibration_frames,
+    render_trajectory_overlay,
+)
 
+# [1단계: 최초 1회] 1~N장 이미지 또는 영상에서 고정 캘리브레이션 추론 및 예시 사진 저장
+frames_bgr, _ = load_calibration_frames(
+    image_paths=["samples/highway_dashcam.jpg"],  # 또는 video_path="clip.mp4", max_frames=6
+)
 calibrator = AutoCameraCalibrator()
-img_bgr = cv2.imread("samples/highway_dashcam.jpg")
-artifacts = calibrator.calibrate(img_bgr, return_artifacts=True)
+report = calibrator.calibrate_frames(frames_bgr)
 
-# 예: Alpamayo 2D (x_forward, y_left) 경로 (단위: m)
+report.calibration.save_json("calibration.json")
 xy_bev = np.column_stack([np.linspace(3.0, 55.0, 64), np.zeros(64)])
 traj = Trajectory2D(xy=xy_bev, label="alpamayo_pred")
 
-overlay_bgr = render_trajectory_overlay(
-    img_bgr, artifacts.result, [traj], scene_depth_m=artifacts.depth_map_m
+example_img = render_trajectory_overlay(
+    report.representative_frame_bgr,
+    report.calibration,
+    [traj],
+    scene_depth_m=report.representative_artifacts.depth_map_m,
 )
-cv2.imwrite("overlay_result.jpg", overlay_bgr)
-artifacts.result.save_json("calibration.json")
+cv2.imwrite("example_overlay.jpg", example_img)
+
+# [2단계: 매 프레임 실시간 주행 루프] 저장된 고정 파라미터만 로드하여 고속 투영 (0.075ms / 13,388 FPS)
+locked_calib = CalibrationResult.load_json("calibration.json")
+uv_pixels, depth_m, valid_mask = locked_calib.project_bev_xy_to_image(xy_bev)
 ```
 
 ### 3) FastAPI 인터랙티브 웹 스튜디오 실행
 ```bash
 .venv/bin/uvicorn autocam_bev.webapp:app --host 127.0.0.1 --port 8000
 ```
-브라우저에서 `http://127.0.0.1:8000` 접속 시 전방 사진 업로드, AI 자동 캘리브레이션, 60fps 파라미터 슬라이더 미세조정 및 커스텀 2D 경로 오버레이를 바로 사용할 수 있습니다.
+브라우저에서 `http://127.0.0.1:8000` 접속 시 **1~N장 다중 사진 또는 `.mp4` 주행 영상 업로드**, 다중 프레임 합의 캘리브레이션, 60fps 파라미터 슬라이더 미세조정, `camera_calibration.json` 및 `example_overlay.jpg` 즉시 다운로드를 사용할 수 있습니다.
 
 ---
 

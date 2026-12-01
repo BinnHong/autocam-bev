@@ -1,26 +1,33 @@
-"""FastAPI Web Studio & REST API for Single-Image Auto-Calibration and Alpamayo Trajectory Overlay."""
+"""FastAPI Web Studio & REST API for Variable-Frame Auto-Calibration and Alpamayo Trajectory Overlay."""
 
 from __future__ import annotations
 
 import base64
+import json
 from pathlib import Path
 import subprocess
+import tempfile
 from typing import Any, Dict, List, Optional
 import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from .calibrator import AutoCameraCalibrator, CalibratorConfig
+from .calibrator import (
+    AutoCameraCalibrator,
+    CalibratorConfig,
+    load_calibration_frames,
+)
 from .overlay import render_bev_topdown_panel, render_trajectory_overlay
 from .trajectory import load_trajectories, make_demo_alpamayo_trajectories
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SAMPLES_DIR = ROOT_DIR / "samples"
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v"}
 
 app = FastAPI(
-    title="AutoCam-BEV: Single-Image Camera Calibration & Alpamayo Trajectory Overlay API",
-    version="0.1.0",
+    title="AutoCam-BEV: Variable-Frame Camera Calibration & Alpamayo Trajectory Overlay API",
+    version="0.2.0",
 )
 
 _CALIBRATOR: Optional[AutoCameraCalibrator] = None
@@ -84,50 +91,96 @@ def get_sample_image(name: str) -> Dict[str, Any]:
 
 @app.post("/api/calibrate")
 async def api_calibrate(
+    images: Optional[List[UploadFile]] = File(default=None),
     image: Optional[UploadFile] = File(default=None),
     sample_name: Optional[str] = Form(default=None),
+    max_frames: int = Form(default=6),
     camera_model: str = Form(default="pinhole"),
     longitudinal_offset_m: float = Form(default=1.50),
     preset: str = Form(default="multimodal_highway"),
     trajectory_json: Optional[str] = Form(default=None),
 ) -> JSONResponse:
-    if image is not None:
-        raw = await image.read()
-        arr = np.frombuffer(raw, dtype=np.uint8)
-        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if bgr is None:
-            raise HTTPException(status_code=400, detail="Invalid uploaded image")
+    uploads: List[UploadFile] = []
+    if images:
+        uploads.extend([u for u in images if u is not None and u.filename])
+    if image is not None and image.filename:
+        uploads.append(image)
+
+    frames_bgr: List[np.ndarray] = []
+    frame_labels: List[str] = []
+    max_f = max(1, min(int(max_frames), 12))
+
+    if uploads:
+        # Check if user uploaded a video file or 1..N image files
+        first_ext = Path(uploads[0].filename or "").suffix.lower()
+        if len(uploads) == 1 and (
+            first_ext in VIDEO_EXTS or (uploads[0].content_type or "").startswith("video/")
+        ):
+            suffix = first_ext if first_ext else ".mp4"
+            raw_vid = await uploads[0].read()
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=True) as tmp:
+                tmp.write(raw_vid)
+                tmp.flush()
+                frames_bgr, frame_labels = load_calibration_frames(
+                    video_path=tmp.name,
+                    max_frames=max_f,
+                )
+        else:
+            if len(uploads) > max_f:
+                idxs = np.linspace(0, len(uploads) - 1, max_f).round().astype(int)
+                uploads = [uploads[i] for i in idxs]
+            for up in uploads:
+                raw = await up.read()
+                arr = np.frombuffer(raw, dtype=np.uint8)
+                bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise HTTPException(status_code=400, detail=f"Invalid uploaded image: {up.filename}")
+                frames_bgr.append(bgr)
+                frame_labels.append(up.filename or "frame.jpg")
+            h0, w0 = frames_bgr[0].shape[:2]
+            frames_bgr = [
+                f if f.shape[:2] == (h0, w0) else cv2.resize(f, (w0, h0), interpolation=cv2.INTER_AREA)
+                for f in frames_bgr
+            ]
     elif sample_name:
         safe_name = Path(sample_name).name
         p = SAMPLES_DIR / safe_name
         if not p.exists():
             raise HTTPException(status_code=404, detail=f"Sample {safe_name} not found")
         bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise HTTPException(status_code=500, detail="Could not decode sample image")
+        frames_bgr = [bgr]
+        frame_labels = [safe_name]
     else:
-        raise HTTPException(status_code=400, detail="Provide either uploaded image or sample_name")
+        raise HTTPException(status_code=400, detail="Provide uploaded image(s)/video or sample_name")
 
     calibrator = get_calibrator()
-    artifacts = calibrator.calibrate(
-        bgr,
+    report = calibrator.calibrate_frames(
+        frames_bgr,
         camera_model=camera_model,  # type: ignore[arg-type]
         longitudinal_offset_m=longitudinal_offset_m,
-        return_artifacts=True,
     )
-    calib = artifacts.result
+    calib = report.calibration
+    rep_bgr = report.representative_frame_bgr
+    rep_art = report.representative_artifacts
+    rep_label = frame_labels[report.representative_index]
 
     if trajectory_json and trajectory_json.strip():
-        import json
-
         trajs = load_trajectories(json.loads(trajectory_json))
     else:
         trajs = make_demo_alpamayo_trajectories(preset=preset)  # type: ignore[arg-type]
 
-    overlay_bgr = render_trajectory_overlay(bgr, calib, trajs, scene_depth_m=artifacts.depth_map_m)
-    bev_bgr = render_bev_topdown_panel(bgr, calib, trajs)
+    overlay_bgr = render_trajectory_overlay(rep_bgr, calib, trajs, scene_depth_m=rep_art.depth_map_m)
+    bev_bgr = render_bev_topdown_panel(rep_bgr, calib, trajs)
 
     return JSONResponse(
         {
             "calibration": calib.to_dict(),
+            "num_frames_used": len(frames_bgr),
+            "representative_index": report.representative_index,
+            "representative_label": rep_label,
+            "frame_labels": frame_labels,
             "trajectories": [
                 {
                     "label": t.label,
@@ -139,9 +192,9 @@ async def api_calibrate(
                 }
                 for t in trajs
             ],
-            "lane_segments": np.round(artifacts.lane_segments, 1).tolist(),
-            "input_data_url": _encode_jpeg_b64(bgr, quality=92),
-            "server_overlay_data_url": _encode_jpeg_b64(overlay_bgr, quality=91),
+            "lane_segments": np.round(rep_art.lane_segments, 1).tolist(),
+            "input_data_url": _encode_jpeg_b64(rep_bgr, quality=92),
+            "server_overlay_data_url": _encode_jpeg_b64(overlay_bgr, quality=92),
             "bev_topview_data_url": _encode_jpeg_b64(bev_bgr, quality=90),
         }
     )
@@ -152,8 +205,8 @@ INDEX_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutoCam-BEV — 전방 단일 영상 자동 캘리브레이션 & Alpamayo 2D 경로 오버레이 스튜디오</title>
-  <meta name="description" content="GeoCalib + MoGe-2 + 차선 소실점 기반 전방 카메라 화각/설치위치 자동 추론 및 E2E(Alpamayo) BEV 경로 오버레이 시스템" />
+  <title>AutoCam-BEV — 가변 N-프레임 자동 캘리브레이션 & Alpamayo 2D 경로 오버레이 스튜디오</title>
+  <meta name="description" content="1~N장 전방 프레임 또는 주행 영상으로부터 고정 카메라 파라미터를 추론하고 검증용 예시 오버레이 사진을 생성하는 시스템" />
   <style>
     :root {
       --bg: hsl(212, 24%, 8%);
@@ -201,7 +254,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
     .layout {
       display: grid;
-      grid-template-columns: 360px minmax(0, 1fr);
+      grid-template-columns: 365px minmax(0, 1fr);
       gap: 18px;
       padding: 18px 24px 28px;
       max-width: 1680px;
@@ -237,6 +290,11 @@ INDEX_HTML = """<!DOCTYPE html>
       color: var(--accent);
       font-size: 0.80rem;
     }
+    .hint {
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 4px;
+    }
     select, input[type="file"], textarea {
       width: 100%;
       background: var(--surface-elevated);
@@ -251,7 +309,7 @@ INDEX_HTML = """<!DOCTYPE html>
       font-family: var(--font-mono);
       font-size: 0.76rem;
       resize: vertical;
-      min-height: 86px;
+      min-height: 78px;
     }
     input[type="range"] {
       width: 100%;
@@ -264,8 +322,8 @@ INDEX_HTML = """<!DOCTYPE html>
       color: hsl(212, 30%, 7%);
       border: none;
       border-radius: 7px;
-      padding: 9px 14px;
-      font-size: 0.85rem;
+      padding: 9px 13px;
+      font-size: 0.84rem;
       font-weight: 650;
       cursor: pointer;
       transition: transform 0.1s ease, background 0.15s ease;
@@ -325,7 +383,7 @@ INDEX_HTML = """<!DOCTYPE html>
     .metric-box .k { font-size: 0.74rem; color: var(--muted); }
     .metric-box .v {
       font-family: var(--font-mono);
-      font-size: 0.96rem;
+      font-size: 0.94rem;
       font-weight: 600;
       margin-top: 3px;
       color: var(--text);
@@ -340,8 +398,8 @@ INDEX_HTML = """<!DOCTYPE html>
 <body>
   <header>
     <div>
-      <h1>AutoCam-BEV · 전방 카메라 자동 캘리브레이션 & Alpamayo 2D 경로 오버레이</h1>
-      <div class="subtitle">GeoCalib (Intrinsics + Gravity) + MoGe-2 (Metric 3D Road RANSAC) + Lane Vanishing Point (Yaw & Lateral Offset)</div>
+      <h1>AutoCam-BEV · 가변 N-프레임 자동 캘리브레이션 & 예시 오버레이 생성기</h1>
+      <div class="subtitle">1~N장 사진 또는 주행 영상 입력 → 단일 고정 calibration.json 합의 출력 + 대표 프레임 검증 오버레이</div>
     </div>
     <div style="display:flex; align-items:center; gap:12px;">
       <div id="statusText" class="status-line">Ready</div>
@@ -353,7 +411,7 @@ INDEX_HTML = """<!DOCTYPE html>
 
   <main class="layout">
     <aside class="panel">
-      <h2 class="section-title">1. 입력 영상 & AI 자동 추론</h2>
+      <h2 class="section-title">1. 가변 프레임 입력 & 파라미터 추론</h2>
       <div class="control-group">
         <label class="ctrl-label" for="sampleSelect">내장 주행 샘플 선택</label>
         <select id="sampleSelect">
@@ -363,8 +421,13 @@ INDEX_HTML = """<!DOCTYPE html>
         </select>
       </div>
       <div class="control-group">
-        <label class="ctrl-label" for="fileInput">또는 직접 전방 사진 업로드</label>
-        <input id="fileInput" type="file" accept="image/*" />
+        <label class="ctrl-label" for="fileInput">직접 사진(1~N장 다중 선택) 또는 영상 업로드</label>
+        <input id="fileInput" type="file" accept="image/*,video/*" multiple />
+        <div class="hint">동일 카메라의 연속 프레임 여러 장이나 .mp4 영상을 올리면 중앙값 합의로 파라미터를 고정합니다.</div>
+      </div>
+      <div class="control-group">
+        <label class="ctrl-label">최대 샘플링 프레임 수 <span id="valMaxF" class="val">6장</span></label>
+        <input id="slMaxF" type="range" min="1" max="10" step="1" value="6" />
       </div>
       <div class="control-group">
         <label class="ctrl-label" for="camModelSelect">카메라 렌즈 왜곡 모델</label>
@@ -375,7 +438,7 @@ INDEX_HTML = """<!DOCTYPE html>
         </select>
       </div>
       <div class="control-group">
-        <label class="ctrl-label" for="presetSelect">E2E / Alpamayo BEV 경로 프리셋</label>
+        <label class="ctrl-label" for="presetSelect">검증용 Alpamayo BEV 경로 프리셋</label>
         <select id="presetSelect">
           <option value="multimodal_highway">Alpamayo Multi-Modal Highway (주행+추월 후보)</option>
           <option value="lane_change_left">Left Lane Change (좌측 차선 변경)</option>
@@ -384,9 +447,10 @@ INDEX_HTML = """<!DOCTYPE html>
           <option value="straight">Straight Keep-Lane (직진 유지)</option>
         </select>
       </div>
-      <div class="btn-row" style="margin-bottom: 18px;">
-        <button id="runCalibBtn" style="flex:1;">AI 자동 캘리브레이션 실행</button>
+      <div class="btn-row" style="margin-bottom: 16px;">
+        <button id="runCalibBtn" style="flex:1;">캘리브레이션 실행</button>
         <button id="exportJsonBtn" class="secondary">JSON 저장</button>
+        <button id="exportOverlayBtn" class="secondary">예시 사진 저장</button>
       </div>
 
       <h2 class="section-title">2. 실시간 파라미터 미세조정 (60fps 투영)</h2>
@@ -427,7 +491,7 @@ INDEX_HTML = """<!DOCTYPE html>
     <section class="panel">
       <div class="stage-grid">
         <div>
-          <h2 class="section-title">전방 카메라 실시간 3D→2D 경로 오버레이 (ISO-8855 Ego Frame)</h2>
+          <h2 class="section-title" id="repTitle">대표 프레임 예시 오버레이 (ISO-8855 Ego Frame)</h2>
           <div class="canvas-wrap">
             <canvas id="overlayCanvas" width="1280" height="720"></canvas>
           </div>
@@ -439,6 +503,7 @@ INDEX_HTML = """<!DOCTYPE html>
       </div>
 
       <div class="metrics-bar">
+        <div class="metric-box"><div class="k">합의 프레임 수</div><div id="mFrames" class="v">—</div></div>
         <div class="metric-box"><div class="k">추론 화각 (HFoV / VFoV)</div><div id="mFov" class="v">—</div></div>
         <div class="metric-box"><div class="k">초점거리 (fx, fy)</div><div id="mFocal" class="v">—</div></div>
         <div class="metric-box"><div class="k">설치 높이 (h_cam)</div><div id="mHeight" class="v">—</div></div>
@@ -455,6 +520,7 @@ INDEX_HTML = """<!DOCTYPE html>
       width: 1280,
       height: 720,
       calibJson: null,
+      serverOverlayUrl: null,
       trajectories: [],
       laneSegments: [],
       params: { hfov: 65, height: 1.35, pitch: 3.5, yaw: 0, roll: 0, lat: 0, lon: 1.5, k1: 0, model: 'pinhole' }
@@ -463,6 +529,10 @@ INDEX_HTML = """<!DOCTYPE html>
     const canvas = document.getElementById('overlayCanvas');
     const ctx = canvas.getContext('2d');
     const statusText = document.getElementById('statusText');
+
+    document.getElementById('slMaxF').addEventListener('input', (e) => {
+      document.getElementById('valMaxF').textContent = `${e.target.value}장`;
+    });
 
     function rotX(a) { const c=Math.cos(a), s=Math.sin(a); return [[1,0,0],[0,c,s],[0,-s,c]]; }
     function rotY(a) { const c=Math.cos(a), s=Math.sin(a); return [[c,0,-s],[0,1,0],[s,0,c]]; }
@@ -518,7 +588,6 @@ INDEX_HTML = """<!DOCTYPE html>
 
       const proj = buildProjector();
 
-      // 1. Metric ground grid
       ctx.save();
       ctx.lineWidth = Math.max(1, state.width / 1000);
       ctx.strokeStyle = 'rgba(185, 230, 225, 0.24)';
@@ -546,7 +615,6 @@ INDEX_HTML = """<!DOCTYPE html>
       }
       ctx.restore();
 
-      // 2. Horizon & Vanishing Point
       const dFwd = [proj.R[0][0], proj.R[1][0], proj.R[2][0]];
       if (dFwd[2] > 0.05) {
         const uVp = proj.fx * (dFwd[0]/dFwd[2]) + proj.cx;
@@ -566,7 +634,6 @@ INDEX_HTML = """<!DOCTYPE html>
         }
       }
 
-      // 3. Trajectories (secondary first, primary on top)
       const trajs = state.trajectories || [];
       for (let idx = trajs.length - 1; idx >= 0; idx--) {
         const t = trajs[idx];
@@ -658,15 +725,17 @@ INDEX_HTML = """<!DOCTYPE html>
     async function runAutoCalibration() {
       const btn = document.getElementById('runCalibBtn');
       btn.disabled = true;
-      statusText.textContent = 'Calibrating (GeoCalib + MoGe-2 + Lane VP)...';
+      const fileEl = document.getElementById('fileInput');
+      const nSel = (fileEl.files && fileEl.files.length) ? fileEl.files.length : 1;
+      statusText.textContent = `Calibrating (${nSel} input${nSel > 1 ? 's' : ''})...`;
       try {
         const fd = new FormData();
-        const fileEl = document.getElementById('fileInput');
         if (fileEl.files && fileEl.files.length > 0) {
-          fd.append('image', fileEl.files[0]);
+          for (const f of fileEl.files) fd.append('images', f);
         } else {
           fd.append('sample_name', document.getElementById('sampleSelect').value);
         }
+        fd.append('max_frames', document.getElementById('slMaxF').value);
         fd.append('camera_model', document.getElementById('camModelSelect').value);
         fd.append('longitudinal_offset_m', state.params.lon.toString());
         fd.append('preset', document.getElementById('presetSelect').value);
@@ -678,6 +747,7 @@ INDEX_HTML = """<!DOCTYPE html>
         const data = await res.json();
 
         state.calibJson = data.calibration;
+        state.serverOverlayUrl = data.server_overlay_data_url;
         state.trajectories = data.trajectories;
         state.laneSegments = data.lane_segments || [];
 
@@ -700,6 +770,10 @@ INDEX_HTML = """<!DOCTYPE html>
         };
         syncSlidersFromState();
 
+        const nUsed = data.num_frames_used || 1;
+        const repIdx = (data.representative_index || 0) + 1;
+        document.getElementById('mFrames').textContent = nUsed > 1 ? `${nUsed}장 합의 (#${repIdx})` : `1장 단일`;
+        document.getElementById('repTitle').textContent = `대표 프레임 예시 오버레이 [${repIdx}/${nUsed} · ${data.representative_label || ''}]`;
         document.getElementById('mFov').textContent = `${intr.hfov_deg.toFixed(1)}° / ${intr.vfov_deg.toFixed(1)}°`;
         document.getElementById('mFocal').textContent = `${intr.fx.toFixed(0)}, ${intr.fy.toFixed(0)} px`;
         document.getElementById('mHeight').textContent = `${extr.height_m.toFixed(3)} m`;
@@ -710,7 +784,7 @@ INDEX_HTML = """<!DOCTYPE html>
         document.getElementById('bevImg').src = data.bev_topview_data_url;
         state.img.onload = () => renderCanvas();
         state.img.src = data.input_data_url;
-        statusText.textContent = 'Calibration Complete';
+        statusText.textContent = nUsed > 1 ? `Consensus Complete (${nUsed} frames)` : 'Calibration Complete';
       } catch (err) {
         statusText.textContent = 'Error: ' + err.message;
       } finally {
@@ -730,6 +804,12 @@ INDEX_HTML = """<!DOCTYPE html>
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = 'camera_calibration.json';
+      a.click();
+    });
+    document.getElementById('exportOverlayBtn').addEventListener('click', () => {
+      const a = document.createElement('a');
+      a.href = canvas.toDataURL('image/jpeg', 0.94);
+      a.download = 'example_overlay.jpg';
       a.click();
     });
 

@@ -1,4 +1,4 @@
-"""autocam_bev: Single-Image Automotive Camera Auto-Calibration & E2E BEV Trajectory Overlay."""
+"""autocam_bev: Single- or Multi-Frame Camera Auto-Calibration & E2E BEV Trajectory Overlay."""
 
 from .camera_model import (
     CalibrationDiagnostics,
@@ -11,6 +11,8 @@ from .calibrator import (
     AutoCameraCalibrator,
     CalibrationArtifacts,
     CalibratorConfig,
+    MultiFrameCalibrationReport,
+    load_calibration_frames,
 )
 from .overlay import (
     render_bev_topdown_panel,
@@ -32,7 +34,9 @@ __all__ = [
     "CameraExtrinsics",
     "CameraIntrinsics",
     "DistortionModel",
+    "MultiFrameCalibrationReport",
     "Trajectory2D",
+    "load_calibration_frames",
     "load_trajectories",
     "make_demo_alpamayo_trajectories",
     "render_bev_topdown_panel",

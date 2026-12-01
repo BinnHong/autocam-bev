@@ -362,6 +362,9 @@ class CalibrationDiagnostics:
     lane_scale_factor_applied: float = 1.0
     horizon_uv_left_right: Optional[Tuple[Tuple[float, float], Tuple[float, float]]] = None
     overall_confidence: float = 0.0
+    num_frames_used: int = 1
+    representative_frame_index: int = 0
+    frame_dispersion: Optional[Dict[str, float]] = None
     timing_ms: Dict[str, float] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -494,3 +497,27 @@ class CalibrationResult:
     def save_json(self, path: str) -> None:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "CalibrationResult":
+        from dataclasses import fields as dc_fields
+
+        intr_raw = data.get("intrinsics", {})
+        intr_keys = {f.name for f in dc_fields(CameraIntrinsics)}
+        intr = CameraIntrinsics(**{k: v for k, v in intr_raw.items() if k in intr_keys})
+
+        extr_raw = data.get("extrinsics", {})
+        extr_keys = {f.name for f in dc_fields(CameraExtrinsics)}
+        extr = CameraExtrinsics(**{k: v for k, v in extr_raw.items() if k in extr_keys})
+
+        diag_raw = data.get("diagnostics", {})
+        diag_keys = {f.name for f in dc_fields(CalibrationDiagnostics)}
+        diag = CalibrationDiagnostics(**{k: v for k, v in diag_raw.items() if k in diag_keys})
+
+        return cls(intrinsics=intr, extrinsics=extr, diagnostics=diag)
+
+    @classmethod
+    def load_json(cls, path: str) -> "CalibrationResult":
+        with open(path, "r", encoding="utf-8") as f:
+            return cls.from_dict(json.load(f))
+

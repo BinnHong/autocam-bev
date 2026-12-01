@@ -67,8 +67,127 @@ class CalibrationArtifacts:
     all_road_segments: np.ndarray  # (K, 4) all candidate road line segments
 
 
+@dataclass
+class MultiFrameCalibrationReport:
+    """Output of variable-N frame joint calibration + representative verification frame."""
+
+    calibration: CalibrationResult
+    representative_frame_bgr: np.ndarray
+    representative_index: int
+    representative_artifacts: CalibrationArtifacts
+    per_frame_results: list[CalibrationResult]
+
+
+def _weighted_median(values: list[float], weights: list[float]) -> float:
+    """Compute bounded-weight interpolated median over 1D samples (robust to outlier frames)."""
+    if len(values) == 0:
+        raise ValueError("Empty values passed to _weighted_median")
+    if len(values) == 1:
+        return float(values[0])
+    arr_v = np.asarray(values, dtype=np.float64)
+    arr_w = np.maximum(np.asarray(weights, dtype=np.float64), 1e-8)
+    med_w = max(float(np.median(arr_w)), 1e-8)
+    arr_w = np.clip(arr_w / med_w, 0.40, 1.80)
+    order = np.argsort(arr_v)
+    v_sorted = arr_v[order]
+    w_sorted = arr_w[order]
+    cum_w = np.cumsum(w_sorted)
+    mid_w = cum_w - 0.5 * w_sorted
+    return float(np.interp(0.5 * float(cum_w[-1]), mid_w, v_sorted))
+
+
+def load_calibration_frames(
+    image_paths: Optional[ list[Union[str, Path]] ] = None,
+    image_dir: Optional[Union[str, Path]] = None,
+    video_path: Optional[Union[str, Path]] = None,
+    max_frames: int = 6,
+) -> Tuple[list[np.ndarray], list[str]]:
+    """Load a variable number of calibration frames (1..N) from image path(s), folder, or video.
+
+    Returns
+    -------
+    frames_bgr : list[np.ndarray]
+        Loaded BGR frames ensured to share identical (H, W) dimensions.
+    frame_labels : list[str]
+        Human-readable source label per frame (filename or video timestamp).
+    """
+    frames: list[np.ndarray] = []
+    labels: list[str] = []
+
+    if image_paths:
+        paths = [Path(p) for p in image_paths]
+        if max_frames > 0 and len(paths) > max_frames:
+            idxs = np.linspace(0, len(paths) - 1, max_frames).round().astype(int)
+            paths = [paths[i] for i in idxs]
+        for p in paths:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise FileNotFoundError(f"Could not read image at {p}")
+            frames.append(bgr)
+            labels.append(p.name)
+
+    if image_dir:
+        d = Path(image_dir)
+        exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+        dir_files = sorted([p for p in d.iterdir() if p.is_file() and p.suffix.lower() in exts])
+        if not dir_files:
+            raise FileNotFoundError(f"No image files found in directory {d}")
+        if max_frames > 0 and len(dir_files) > max_frames:
+            idxs = np.linspace(0, len(dir_files) - 1, max_frames).round().astype(int)
+            dir_files = [dir_files[i] for i in idxs]
+        for p in dir_files:
+            bgr = cv2.imread(str(p), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                frames.append(bgr)
+                labels.append(p.name)
+
+    if video_path:
+        vp = Path(video_path)
+        cap = cv2.VideoCapture(str(vp))
+        if not cap.isOpened():
+            raise FileNotFoundError(f"Could not open video at {vp}")
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        n_target = max(int(max_frames), 1)
+        if total > 2:
+            lo = int(total * 0.05)
+            hi = max(int(total * 0.92), lo + 1)
+            anchors = np.linspace(lo, hi, min(n_target, hi - lo + 1)).round().astype(int)
+            for f_idx in anchors:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(f_idx))
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    frames.append(frame)
+                    labels.append(f"{vp.stem}_f{int(f_idx):04d}({int(f_idx)/max(fps,1e-3):.1f}s)")
+        else:
+            # Fallback sequential read when container omits frame count
+            read_all = []
+            while len(read_all) < 180:
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                read_all.append(frame)
+            if read_all:
+                idxs = np.linspace(0, len(read_all) - 1, min(n_target, len(read_all))).round().astype(int)
+                for i in idxs:
+                    frames.append(read_all[i])
+                    labels.append(f"{vp.stem}_f{int(i):04d}")
+        cap.release()
+
+    if not frames:
+        raise ValueError("No valid calibration frames provided.")
+
+    # Ensure consistent (H, W) across all frames from the same camera
+    h0, w0 = frames[0].shape[:2]
+    normalized = [
+        f if f.shape[:2] == (h0, w0) else cv2.resize(f, (w0, h0), interpolation=cv2.INTER_AREA)
+        for f in frames
+    ]
+    return normalized, labels
+
+
 class AutoCameraCalibrator:
-    """Automatic single-image camera intrinsic & extrinsic calibrator for BEV trajectory overlay."""
+    """Automatic single- or multi-frame camera intrinsic & extrinsic calibrator."""
 
     def __init__(self, config: Optional[CalibratorConfig] = None) -> None:
         self.config = config or CalibratorConfig()
@@ -111,6 +230,431 @@ class AutoCameraCalibrator:
         if bgr is None:
             raise FileNotFoundError(f"Could not read image at {image_path}")
         return self.calibrate(bgr, return_artifacts=return_artifacts)
+
+    def calibrate_frames(
+        self,
+        frames_bgr: list[np.ndarray],
+        camera_model: Optional[DistortionModel] = None,
+        longitudinal_offset_m: Optional[float] = None,
+        known_hfov_deg: Optional[float] = None,
+        known_height_m: Optional[float] = None,
+    ) -> MultiFrameCalibrationReport:
+        """Infer locked camera parameters from a variable number of frames (N >= 1) and return
+        the consensus calibration plus the clearest representative frame & artifacts for overlay preview.
+        """
+        if not frames_bgr:
+            raise ValueError("frames_bgr must contain at least 1 image.")
+
+        if len(frames_bgr) == 1:
+            art = self.calibrate(
+                frames_bgr[0],
+                camera_model=camera_model,
+                longitudinal_offset_m=longitudinal_offset_m,
+                known_hfov_deg=known_hfov_deg,
+                known_height_m=known_height_m,
+                return_artifacts=True,
+            )
+            assert isinstance(art, CalibrationArtifacts)
+            art.result.diagnostics.num_frames_used = 1
+            art.result.diagnostics.representative_frame_index = 0
+            return MultiFrameCalibrationReport(
+                calibration=art.result,
+                representative_frame_bgr=frames_bgr[0],
+                representative_index=0,
+                representative_artifacts=art,
+                per_frame_results=[art.result],
+            )
+
+        import time
+
+        cam_model = camera_model or self.config.camera_model
+        lon_offset = (
+            self.config.longitudinal_offset_m
+            if longitudinal_offset_m is None
+            else float(longitudinal_offset_m)
+        )
+        gc_weights = "pinhole" if cam_model == "pinhole" else "distorted"
+        gc_model = self._get_geocalib(gc_weights)
+        moge = self._get_moge()
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        t_total_start = time.perf_counter()
+
+        h_orig, w_orig = frames_bgr[0].shape[:2]
+        infer_w = min(self.config.moge_infer_width, w_orig)
+        infer_h = max(int(round(h_orig * infer_w / w_orig)), 64)
+        aspect_ratio = infer_w / infer_h
+        diag_factor = (1.0 + aspect_ratio**2) ** 0.5
+        use_fp16 = self.device.type == "cuda"
+
+        from moge.utils.geometry_torch import recover_focal_shift
+        try:
+            import utils3d_moge as utils3d
+        except ImportError:
+            import utils3d
+
+        # ------------------------------------------------------------------
+        # Pass 1: Extract GeoCalib + MoGe-2 features once per frame -> Consensus Shared Intrinsics
+        # ------------------------------------------------------------------
+        t_s12_start = time.perf_counter()
+        raw_cache = []
+        hfov_cands: list[float] = []
+        hfov_weights: list[float] = []
+        aspect_fs: list[float] = []
+        cxs: list[float] = []
+        cys: list[float] = []
+        k1s: list[float] = []
+        k2s: list[float] = []
+
+        for bgr in frames_bgr:
+            if bgr.shape[:2] != (h_orig, w_orig):
+                bgr = cv2.resize(bgr, (w_orig, h_orig), interpolation=cv2.INTER_AREA)
+            rgb_orig = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            img_gc = torch.from_numpy(rgb_orig).permute(2, 0, 1).float().div(255.0).to(self.device)
+            priors = {}
+            if known_hfov_deg is not None:
+                f_p = (w_orig / 2.0) / math.tan(math.radians(known_hfov_deg) / 2.0)
+                priors["focal"] = torch.tensor(f_p, dtype=torch.float32, device=self.device)
+
+            with warnings.catch_warnings(), torch.no_grad():
+                warnings.simplefilter("ignore")
+                gc_out = gc_model.calibrate(img_gc, camera_model=cam_model, priors=priors if priors else None)
+
+            gc_cam = gc_out["camera"]
+            gc_grav = gc_out["gravity"]
+            fx_gc = float(gc_cam.f[0, 0].cpu().item())
+            fy_gc = float(gc_cam.f[0, 1].cpu().item())
+            cx_gc = float(gc_cam.c[0, 0].cpu().item())
+            cy_gc = float(gc_cam.c[0, 1].cpu().item())
+            k1_gc, k2_gc = 0.0, 0.0
+            if hasattr(gc_cam, "dist") and gc_cam.dist is not None and gc_cam.num_dist_params() > 0:
+                dvals = gc_cam.dist[0, : gc_cam.num_dist_params()].cpu().numpy().tolist()
+                if len(dvals) >= 1:
+                    k1_gc = float(dvals[0])
+                if len(dvals) >= 2:
+                    k2_gc = float(dvals[1])
+
+            up_gc = gc_grav.vec3d[0].cpu().numpy().astype(np.float64)
+            up_gc /= max(np.linalg.norm(up_gc), 1e-12)
+            vfov_std_deg = math.degrees(float(gc_out["vfov_uncertainty"][0].cpu().item()))
+            hfov_gc_deg = math.degrees(2.0 * math.atan(w_orig / (2.0 * fx_gc)))
+
+            rgb_small = (
+                cv2.resize(rgb_orig, (infer_w, infer_h), interpolation=cv2.INTER_AREA)
+                if (infer_w != w_orig or infer_h != h_orig)
+                else rgb_orig
+            )
+            t_moge = (
+                torch.from_numpy(rgb_small).permute(2, 0, 1).unsqueeze(0).float().div(255.0).to(self.device)
+            )
+            with warnings.catch_warnings(), torch.inference_mode():
+                warnings.simplefilter("ignore")
+                with torch.autocast(
+                    device_type=self.device.type,
+                    dtype=torch.float16,
+                    enabled=use_fp16 and moge.dtype != torch.float16,
+                ):
+                    raw_m = moge.forward(t_moge, num_tokens=self.config.moge_num_tokens)
+
+                pts_aff = raw_m["points"].float().cpu()
+                nrm_raw = raw_m["normal"].float().cpu()
+                msk_bin = (raw_m["mask"].float() > 0.5).cpu()
+                m_scale = raw_m["metric_scale"].float().cpu()
+
+                focal_free, _ = recover_focal_shift(pts_aff, msk_bin)
+                fx_norm_free = float((focal_free[0] / 2.0 * diag_factor / aspect_ratio).item())
+                hfov_moge_deg = math.degrees(2.0 * math.atan(0.5 / max(fx_norm_free, 1e-6)))
+
+            sigma_gc = max(vfov_std_deg * (w_orig / max(h_orig, 1)), 2.5)
+            sigma_moge = 5.5
+            w_gc = 1.0 / (sigma_gc * sigma_gc)
+            w_mg = 1.0 / (sigma_moge * sigma_moge)
+            hfov_i = float(known_hfov_deg) if known_hfov_deg is not None else (w_gc * hfov_gc_deg + w_mg * hfov_moge_deg) / (w_gc + w_mg)
+            inv_var_i = w_gc + w_mg
+
+            hfov_cands.append(hfov_i)
+            hfov_weights.append(inv_var_i)
+            aspect_fs.append(fy_gc / max(fx_gc, 1e-6))
+            cxs.append(cx_gc)
+            cys.append(cy_gc)
+            k1s.append(k1_gc)
+            k2s.append(k2_gc)
+
+            raw_cache.append(
+                {
+                    "bgr": bgr,
+                    "up_gc": up_gc,
+                    "vfov_std_deg": vfov_std_deg,
+                    "hfov_gc_deg": hfov_gc_deg,
+                    "hfov_moge_deg": hfov_moge_deg,
+                    "pts_aff": pts_aff,
+                    "nrm_raw": nrm_raw,
+                    "msk_bin": msk_bin,
+                    "m_scale": m_scale,
+                }
+            )
+
+        hfov_shared = (
+            float(known_hfov_deg)
+            if known_hfov_deg is not None
+            else _weighted_median(hfov_cands, hfov_weights)
+        )
+        fx_shared = (w_orig / 2.0) / math.tan(math.radians(hfov_shared) / 2.0)
+        fy_shared = fx_shared * _weighted_median(aspect_fs, hfov_weights)
+        intrinsics_shared = CameraIntrinsics(
+            width=w_orig,
+            height=h_orig,
+            fx=fx_shared,
+            fy=fy_shared,
+            cx=_weighted_median(cxs, hfov_weights),
+            cy=_weighted_median(cys, hfov_weights),
+            distortion_model=cam_model,
+            k1=_weighted_median(k1s, hfov_weights),
+            k2=_weighted_median(k2s, hfov_weights),
+        )
+        t_s12_end = time.perf_counter()
+
+        # ------------------------------------------------------------------
+        # Pass 2: Lock all N frames to shared intrinsics -> Road Plane + Lane Consensus
+        # ------------------------------------------------------------------
+        t_geo_start = time.perf_counter()
+        focal_locked = torch.tensor(
+            [aspect_ratio / diag_factor / math.tan(math.radians(hfov_shared) / 2.0)],
+            dtype=torch.float32,
+        )
+        fx_n = focal_locked / 2.0 * diag_factor / aspect_ratio
+        fy_n = focal_locked / 2.0 * diag_factor
+        half_t = torch.tensor(0.5, dtype=torch.float32)
+        K_norm_t = utils3d.pt.intrinsics_from_focal_center(fx_n, fy_n, half_t, half_t)
+
+        per_frame_results: list[CalibrationResult] = []
+        per_frame_artifacts: list[CalibrationArtifacts] = []
+        heights_i: list[float] = []
+        plane_weights_i: list[float] = []
+        pitches_i: list[float] = []
+        rolls_i: list[float] = []
+        yaws_i: list[float] = []
+        yaw_weights_i: list[float] = []
+        lats_i: list[float] = []
+        lat_weights_i: list[float] = []
+        lane_widths_i: list[float] = []
+        rep_scores: list[float] = []
+
+        for item in raw_cache:
+            pts_aff = item["pts_aff"]
+            msk_bin = item["msk_bin"]
+            m_scale = item["m_scale"]
+            nrm_raw = item["nrm_raw"]
+            up_gc = item["up_gc"]
+            bgr = item["bgr"]
+
+            with torch.inference_mode():
+                _, shift_locked = recover_focal_shift(pts_aff, msk_bin, focal=focal_locked)
+                z_shifted = pts_aff[..., 2] + shift_locked[:, None, None]
+                msk_valid = msk_bin & (z_shifted > 0)
+                depth_t = z_shifted * m_scale[:, None, None]
+                pts_metric_t = utils3d.pt.depth_map_to_point_map(depth_t, intrinsics=K_norm_t)
+                pts_metric_t = torch.where(msk_valid[..., None], pts_metric_t, torch.inf)
+                depth_t = torch.where(msk_valid, depth_t, torch.inf)
+                nrm_masked_t = torch.where(msk_valid[..., None], nrm_raw, torch.zeros_like(nrm_raw))
+
+            pts_small = pts_metric_t[0].numpy().astype(np.float64)
+            nrm_small = nrm_masked_t[0].numpy().astype(np.float64)
+            dep_small = depth_t[0].numpy().astype(np.float64)
+            msk_small = msk_valid[0].numpy().astype(bool)
+
+            up_road, h_road_m, inlier_mask_small, plane_stats = self._fit_road_plane_ransac(
+                pts_small=pts_small,
+                nrm_small=nrm_small,
+                dep_small=dep_small,
+                msk_small=msk_small,
+                up_prior=up_gc,
+            )
+            inlier_cnt = int(plane_stats["inlier_count"])
+            inlier_strength = min(inlier_cnt / 2500.0, 1.0)
+            w_road_up = 0.65 * inlier_strength
+            up_fused = (1.0 - w_road_up) * up_gc + w_road_up * up_road
+            up_fused /= max(np.linalg.norm(up_fused), 1e-12)
+
+            if inlier_cnt >= 80:
+                h_est = float(np.median(-(pts_small[inlier_mask_small] @ up_fused)))
+            else:
+                h_est = h_road_m
+            h_i = float(known_height_m) if known_height_m is not None else float(np.clip(h_est, 0.65, 3.20))
+
+            extr_i = CameraExtrinsics.from_up_and_yaw(
+                up_in_cam=up_fused,
+                height_m=h_i,
+                yaw_left_deg=0.0,
+                lateral_offset_m=0.0,
+                longitudinal_offset_m=lon_offset,
+            )
+            diag_i = CalibrationDiagnostics(
+                geocalib_hfov_deg=round(item["hfov_gc_deg"], 3),
+                moge_hfov_deg=round(item["hfov_moge_deg"], 3),
+                road_plane_inlier_count=inlier_cnt,
+                road_plane_inlier_ratio=round(float(plane_stats["inlier_ratio"]), 4),
+                road_plane_rmse_m=round(float(plane_stats["rmse_m"]), 4) if plane_stats["rmse_m"] is not None else None,
+                road_height_raw_m=round(h_road_m, 4),
+            )
+            calib_i = CalibrationResult(intrinsics=intrinsics_shared, extrinsics=extr_i, diagnostics=diag_i)
+
+            cos_up_small = np.sum(nrm_small * up_fused[None, None, :], axis=-1)
+            flat_surface_small = (
+                msk_small
+                & np.isfinite(dep_small)
+                & (dep_small >= 2.0)
+                & (dep_small <= 60.0)
+                & (cos_up_small >= math.cos(math.radians(22.0)))
+            )
+            flat_surface_orig = (
+                cv2.resize(flat_surface_small.astype(np.uint8), (w_orig, h_orig), interpolation=cv2.INTER_NEAREST) > 0
+            )
+            inlier_mask_orig = (
+                cv2.resize(inlier_mask_small.astype(np.uint8), (w_orig, h_orig), interpolation=cv2.INTER_NEAREST) > 0
+            )
+            depth_orig = cv2.resize(
+                np.where(np.isfinite(dep_small), dep_small, 0.0).astype(np.float32),
+                (w_orig, h_orig),
+                interpolation=cv2.INTER_LINEAR,
+            )
+            depth_orig = np.where(depth_orig > 0.05, depth_orig, np.inf)
+
+            all_segs, vp_segs, vp_uv, vp_conf = self._estimate_road_vanishing_point(
+                image_bgr=bgr,
+                calib=calib_i,
+                flat_surface_mask=flat_surface_orig,
+            )
+            diag_i.vp_total_segments = int(len(all_segs))
+            diag_i.vp_inlier_segments = int(len(vp_segs))
+            diag_i.vp_confidence = round(float(vp_conf), 3)
+
+            if self.config.estimate_yaw_from_lanes and vp_uv is not None and vp_conf > 0.15:
+                raw_yaw = calib_i.yaw_from_vanishing_point_uv(vp_uv)
+                calib_i.extrinsics.yaw_left_deg = float(np.clip(min(vp_conf, 0.88) * raw_yaw, -15.0, 15.0))
+
+            if len(vp_segs) >= 2:
+                lat_m, lw_m, yl_m, yr_m = self._estimate_ego_lane_lateral_offset(calib=calib_i, inlier_segments=vp_segs)
+                if lw_m is not None:
+                    diag_i.estimated_lane_width_m = round(lw_m, 3)
+                    diag_i.left_lane_y_m = round(yl_m, 3) if yl_m is not None else None
+                    diag_i.right_lane_y_m = round(yr_m, 3) if yr_m is not None else None
+                    lane_widths_i.append(lw_m)
+                    if self.config.estimate_lateral_offset_from_lanes and lat_m is not None:
+                        calib_i.extrinsics.lateral_offset_m = float(np.clip(lat_m, -0.95, 0.95))
+                    if (
+                        known_height_m is None
+                        and self.config.lane_width_scale_prior_m is not None
+                        and 2.4 <= lw_m <= 5.2
+                    ):
+                        target_w = float(self.config.lane_width_scale_prior_m)
+                        scale_ratio = float(np.clip(target_w / lw_m, 0.78, 1.28))
+                        applied = 0.5 * 1.0 + 0.5 * scale_ratio
+                        calib_i.extrinsics.height_m *= applied
+                        calib_i.extrinsics.lateral_offset_m *= applied
+                    if self.config.estimate_lateral_offset_from_lanes and lat_m is not None:
+                        lats_i.append(calib_i.extrinsics.lateral_offset_m)
+                        lat_weights_i.append(max(vp_conf, 0.2))
+
+            rmse_val = float(plane_stats["rmse_m"]) if plane_stats["rmse_m"] is not None else 0.05
+            pw = max(float(inlier_cnt), 20.0) / max(rmse_val, 0.01)
+            heights_i.append(calib_i.extrinsics.height_m)
+            plane_weights_i.append(pw)
+            pitches_i.append(calib_i.extrinsics.pitch_down_deg)
+            rolls_i.append(calib_i.extrinsics.roll_deg)
+            yaws_i.append(calib_i.extrinsics.yaw_left_deg)
+            yaw_weights_i.append(max(vp_conf, 0.12))
+
+            plane_score = float(np.clip(inlier_cnt / 2500.0, 0.1, 1.0))
+            rep_scores.append(0.65 * plane_score + 0.35 * vp_conf)
+
+            per_frame_results.append(calib_i)
+            per_frame_artifacts.append(
+                CalibrationArtifacts(
+                    result=calib_i,
+                    depth_map_m=depth_orig,
+                    road_inlier_mask=inlier_mask_orig,
+                    lane_segments=vp_segs,
+                    all_road_segments=all_segs,
+                )
+            )
+
+        # Robust Consensus Aggregation across N frames
+        h_final = _weighted_median(heights_i, plane_weights_i)
+        pitch_final = _weighted_median(pitches_i, plane_weights_i)
+        roll_final = _weighted_median(rolls_i, plane_weights_i)
+        yaw_final = _weighted_median(yaws_i, yaw_weights_i)
+        lat_final = _weighted_median(lats_i, lat_weights_i) if lats_i else 0.0
+
+        extr_final = CameraExtrinsics(
+            height_m=h_final,
+            lateral_offset_m=lat_final,
+            longitudinal_offset_m=lon_offset,
+            pitch_down_deg=pitch_final,
+            roll_deg=roll_final,
+            yaw_left_deg=yaw_final,
+        )
+
+        best_idx = int(np.argmax(rep_scores))
+        best_art = per_frame_artifacts[best_idx]
+        t_total_end = time.perf_counter()
+
+        diag_final = CalibrationDiagnostics(
+            geocalib_hfov_deg=round(float(np.median([r["hfov_gc_deg"] for r in raw_cache])), 3),
+            moge_hfov_deg=round(float(np.median([r["hfov_moge_deg"] for r in raw_cache])), 3),
+            road_plane_inlier_count=best_art.result.diagnostics.road_plane_inlier_count,
+            road_plane_inlier_ratio=best_art.result.diagnostics.road_plane_inlier_ratio,
+            road_plane_rmse_m=best_art.result.diagnostics.road_plane_rmse_m,
+            road_height_raw_m=round(h_final, 4),
+            vp_inlier_segments=best_art.result.diagnostics.vp_inlier_segments,
+            vp_total_segments=best_art.result.diagnostics.vp_total_segments,
+            vp_confidence=best_art.result.diagnostics.vp_confidence,
+            estimated_lane_width_m=round(float(np.median(lane_widths_i)), 3) if lane_widths_i else None,
+            num_frames_used=len(frames_bgr),
+            representative_frame_index=best_idx,
+            frame_dispersion={
+                "hfov_std_deg": round(float(np.std(hfov_cands)), 3),
+                "height_std_m": round(float(np.std(heights_i)), 4),
+                "pitch_std_deg": round(float(np.std(pitches_i)), 3),
+                "roll_std_deg": round(float(np.std(rolls_i)), 3),
+                "yaw_std_deg": round(float(np.std(yaws_i)), 3),
+            },
+            overall_confidence=round(min(float(np.mean(rep_scores)) + 0.12 * math.log2(len(frames_bgr)), 0.98), 3),
+            timing_ms={
+                "neural_pass_total_ms": round((t_s12_end - t_s12_start) * 1000.0, 2),
+                "consensus_geometry_ms": round((t_total_end - t_geo_start) * 1000.0, 2),
+                "total_ms": round((t_total_end - t_total_start) * 1000.0, 2),
+                "per_frame_avg_ms": round((t_total_end - t_total_start) * 1000.0 / len(frames_bgr), 2),
+            },
+        )
+        calib_final = CalibrationResult(
+            intrinsics=intrinsics_shared,
+            extrinsics=extr_final,
+            diagnostics=diag_final,
+        )
+        diag_final.vanishing_point_uv = tuple(round(v, 2) for v in calib_final.forward_vanishing_point_uv())
+        h_lr = calib_final.horizon_segment_uv()
+        diag_final.horizon_uv_left_right = (
+            (round(h_lr[0][0], 2), round(h_lr[0][1], 2)),
+            (round(h_lr[1][0], 2), round(h_lr[1][1], 2)),
+        )
+
+        rep_art_final = CalibrationArtifacts(
+            result=calib_final,
+            depth_map_m=best_art.depth_map_m,
+            road_inlier_mask=best_art.road_inlier_mask,
+            lane_segments=best_art.lane_segments,
+            all_road_segments=best_art.all_road_segments,
+        )
+
+        return MultiFrameCalibrationReport(
+            calibration=calib_final,
+            representative_frame_bgr=raw_cache[best_idx]["bgr"],
+            representative_index=best_idx,
+            representative_artifacts=rep_art_final,
+            per_frame_results=per_frame_results,
+        )
 
     def calibrate(
         self,
