@@ -194,7 +194,9 @@ autocam-bev/
 │   └── wide_angle_heldout_results.json# 미사용(Held-out) 프레임 중앙 vs 가장자리 절제 실험(Ablation) 결과
 ├── samples/                   # 테스트용 전방 주행 영상 샘플 3종
 ├── outputs/                   # 추론된 JSON 캘리브레이션, 오버레이, 탑뷰 BEV, 벤치마크 비교 이미지
-└── tests/                     # F-theta 역투영 정합성, 광학 중심 고정, 미사용 프레임 중앙/가장자리 오차 테스트
+├── tests/                     # F-theta 역투영 정합성, 광학 중심 고정, 미사용 프레임 중앙/가장자리 오차 테스트
+├── LICENSE                    # 본 저장소 소스 코드 라이선스 (Apache License 2.0)
+└── THIRD_PARTY_NOTICES.md     # 기반 모델·사전학습 가중치·런타임 패키지·데이터셋별 라이선스 및 고지문
 ```
 
 ---
@@ -299,3 +301,19 @@ uv_pixels, depth_m, valid_mask = locked_calib.project_bev_xy_to_image(xy_bev)
 | ![Highway Overlay](outputs/highway_dashcam_overlay.jpg) | ![Highway Diagnostic](outputs/highway_dashcam_diagnostic_2x2.jpg) |
 | **도심 교차로 좌차선 변경 오버레이 (`simple_radial`)** | **밀집 정체 도심 구간 2x2 진단 및 선행차 3D 차폐** |
 | ![Urban Overlay](outputs/urban_av_cam_overlay.jpg) | ![Traffic Diagnostic](outputs/traffic_street_diagnostic_2x2.jpg) |
+
+---
+
+## 8. 라이선스 및 서드파티 고지 (License & Third-Party Notices)
+
+본 저장소 자체 코드(`autocam_bev/`)는 **[Apache License 2.0](LICENSE)** 하에 배포됩니다.  
+연동되는 기반 모델·사전학습 가중치·런타임 패키지·평가 데이터셋별 세부 조건과 필수 귀속 문구는 **[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)** 에 정리되어 있습니다.
+
+| 구분 | 대상 요소 | 라이선스 | 상업적 이용 | 주요 준수 사항 |
+| :--- | :--- | :--- | :---: | :--- |
+| **본 저장소 코드** | `autocam_bev/*`, `setup_env.sh`, `tests/*` | **[Apache-2.0](LICENSE)** | **가능** | 저작권·라이선스 고지 및 수정 파일 변경 표시 |
+| **기반 모델 (코드)** | `GeoCalib`, `AnyCalib`, `DINOv2` (`Apache-2.0`) / `MoGe-2`, `utils3d-moge` (`MIT`) | **Apache-2.0 / MIT** | **가능** | 전염성(`GPL`/`AGPL`) 라이선스 없음, 각 저작권 고지 유지 |
+| **기반 모델 (가중치)** | `GeoCalib` (**CC BY 4.0**), `AnyCalib` (**Apache-2.0**), `MoGe-2` (**MIT**) | **CC BY 4.0 / Apache-2.0 / MIT** | **가능** | **`GeoCalib` 가중치 사용·배포 시 `ETH Zurich` 출처 및 `CC BY 4.0` 링크 표기 필수** |
+| **Python 패키지** | `PyTorch`, `OpenCV`, `SciPy`, `NumPy`, `Kornia`, `FastAPI` 등 | **BSD-3-Clause / Apache-2.0 / MIT** | **가능** | 표준 오픈소스 저작권 고지 유지 |
+| **벤치마크 데이터셋** | `Cityscapes`, `nuScenes`, `KITTI`, `KITScenes-LongTail` *(평가 스크립트 전용)* | **비영리 연구 전용 (`NC`)** | **불가** | `benchmarks/` 재현 시에만 사용 (상용 패키징 시 벤치마크 데이터·시각화 제외) |
+

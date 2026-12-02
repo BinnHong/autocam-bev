@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "autocam-bev"
 version = "0.3.0"
 description = "Variable-frame automotive camera auto-calibration (Pinhole / Radial / Divisional / F-theta + measured optical center) & held-out Center/Edge BEV trajectory overlay"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
