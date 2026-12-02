@@ -6,12 +6,14 @@ build-backend = "setuptools.build_meta"
 name = "autocam-bev"
 version = "0.3.0"
 description = "Variable-frame automotive camera auto-calibration (Pinhole / Radial / Divisional / F-theta + measured optical center) & held-out Center/Edge BEV trajectory overlay"
+readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.10",
     "opencv-python-headless>=4.9",
+    "Pillow>=10.0",
     "torch>=2.2",
     "torchvision>=0.17",
     "kornia>=0.7",
@@ -21,9 +23,24 @@ dependencies = [
     "python-multipart>=0.0.9",
 ]
 
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+benchmark = ["requests>=2.31", "tqdm>=4.66", "matplotlib>=3.8"]
+
+[project.urls]
+Homepage = "https://github.com/BinnHong/autocam-bev"
+Repository = "https://github.com/BinnHong/autocam-bev"
+Issues = "https://github.com/BinnHong/autocam-bev/issues"
+
 [project.scripts]
 autocam-bev = "autocam_bev.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["autocam_bev*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["third_party", ".venv", "venv", "build", "dist"]
+
+

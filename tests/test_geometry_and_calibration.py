@@ -133,7 +133,7 @@ def test_alpamayo_action_rollout_and_coord_conversion():
 
 
 def test_end_to_end_auto_calibration_on_driving_sample():
-    sample_path = Path("/home/antigravity/auto_cam_calib/samples/highway_dashcam.jpg")
+    sample_path = Path(__file__).resolve().parents[1] / "samples" / "highway_dashcam.jpg"
     if not sample_path.exists():
         pytest.skip("Sample driving photo not present")
 
@@ -173,7 +173,7 @@ def test_variable_frame_loader_and_multiframe_consensus(tmp_path: Path):
     med = _weighted_median([80.0, 82.0, 81.5, 150.0], [1.0, 1.2, 1.1, 0.4])
     assert 80.0 <= med <= 82.0
 
-    sample_a = Path("/home/antigravity/auto_cam_calib/samples/highway_dashcam.jpg")
+    sample_a = Path(__file__).resolve().parents[1] / "samples" / "highway_dashcam.jpg"
     if not sample_a.exists():
         pytest.skip("Sample driving photo not present")
 
@@ -274,7 +274,7 @@ def test_ftheta_multiframe_with_heldout_center_edge_report(tmp_path: Path):
     from autocam_bev.cli import main as cli_main
     from autocam_bev.evaluation import evaluate_heldout_with_gt
 
-    sample_a = Path("/home/antigravity/auto_cam_calib/samples/highway_dashcam.jpg")
+    sample_a = Path(__file__).resolve().parents[1] / "samples" / "highway_dashcam.jpg"
     if not sample_a.exists():
         pytest.skip("Sample driving photo not present")
 

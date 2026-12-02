@@ -95,15 +95,19 @@
 `benchmarks/evaluate_datasets.py` 및 `benchmarks/evaluate_wide_angle_heldout.py` 검증에 사용된 아래 4개 공개 데이터셋은 **비영리 학술·연구 목적(`Non-Commercial`)으로만 사용 가능**합니다.
 
 1. **Cityscapes Dataset** (`https://www.cityscapes-dataset.com/license/`)
-   - **Cityscapes License Agreement**: 비영리 학술 연구 및 교육 목적 전용(상업적 이용·재배포 금지, 논문 발표 시 Cordts et al., CVPR 2016 인용 필수).
+   - **Cityscapes License Agreement**: 비영리 학술 연구 및 교육 목적 전용(상업적 이용·재배포 금지, 공개 결과물 발표 시 *Cordts et al., "The Cityscapes Dataset for Semantic Urban Scene Understanding", CVPR 2016* 인용 필수).
 2. **nuScenes Dataset** (`https://www.nuscenes.org/terms-of-use`)
-   - **CC BY-NC-SA 4.0** (Motional): 비영리 목적 전용, 출처 표시 및 동일조건변경허락(ShareAlike).
+   - **CC BY-NC-SA 4.0** (Motional): 비영리 목적 전용, 출처 표시(*Caesar et al., "nuScenes: A Multimodal Dataset for Autonomous Driving", CVPR 2020*) 및 동일조건변경허락(ShareAlike).
 3. **KITTI Vision Benchmark Suite** (`https://www.cvlibs.net/datasets/kitti/`)
-   - **CC BY-NC-SA 3.0** (Karlsruhe Institute of Technology & Toyota Technological Institute at Chicago): 비영리 목적 전용, 출처 표시 및 동일조건변경허락.
-4. **KITScenes-LongTail** (`https://huggingface.co/datasets/KIT-MRT/KITScenes-LongTail` / `Voxel51/KITScenes-LongTail`)
-   - **CC BY-NC 4.0 + 추가 데이터셋 약관** (KIT-MRT): 비영리 연구 전용, 연구 출판 시 원문 논문 인용 및 미디어 활용 시 `kitscenes.com` 링크 표기 필수 (추가 약관이 CC BY-NC 4.0과 충돌 시 데이터셋 약관 우선).
+   - **CC BY-NC-SA 3.0** (Karlsruhe Institute of Technology & Toyota Technological Institute at Chicago): 비영리 목적 전용, 출처 표시(*Geiger et al., "Are we ready for Autonomous Driving? The KITTI Vision Benchmark Suite", CVPR 2012*) 및 동일조건변경허락.
+4. **KITScenes-LongTail** (`https://kitscenes.com` / `https://huggingface.co/datasets/KIT-MRT/KITScenes-LongTail` / `Voxel51/KITScenes-LongTail`)
+   - **CC BY-NC 4.0 + 추가 데이터셋 약관** (KIT-MRT): 비영리 연구 전용, 연구 출판 시 원문 논문 인용 및 미디어 활용 시 `https://kitscenes.com` 링크 표기 필수 (추가 약관이 CC BY-NC 4.0과 충돌 시 데이터셋 약관 우선).
 
-> **상업 배포 시 권고 사항**: 상업 제품이나 사내 상용 파이프라인으로 본 저장소를 패키징할 때는 `autocam_bev/` 핵심 라이브러리만 배포하고, 비영리 데이터셋 시각화가 담긴 `outputs/benchmark_gt_vs_pred.jpg` 및 `third_party/benchmark_cache/` 폴더는 배포 패키지에서 제외하시기 바랍니다.
+### 4.3 번들 데모 샘플 이미지 (`samples/`) 출처
+- `samples/highway_dashcam.jpg`, `samples/urban_av_cam.jpg`: 본 프로젝트 데모 검증을 위해 생성된 합성(Synthetic) 주행 이미지입니다.
+- `samples/traffic_street.jpg`: `microsoft/MoGe` 공식 저장소 예제(`example_images/03_Traffic.jpg`)에서 가져온 데모 테스트 이미지입니다.
+
+> **상업 배포 시 권고 사항**: 상업 제품이나 사내 상용 파이프라인으로 본 저장소를 패키징할 때는 `autocam_bev/` 핵심 라이브러리만 배포하고, 비영리 데이터셋 시각화가 담긴 `outputs/benchmark_gt_vs_pred.jpg`, 외부 데모 이미지 `samples/traffic_street.jpg`(`outputs/traffic_street_*` 포함), 및 `third_party/benchmark_cache/` 폴더는 배포 패키지에서 제외하시기 바랍니다.
 
 ---
 

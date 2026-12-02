@@ -1,5 +1,15 @@
 # AutoCam-BEV: 광각 F-theta & 가변 프레임(1~N장 / 영상) 자동 카메라 캘리브레이션 & E2E (Alpamayo) 2D 경로 오버레이 시스템
 
+<div align="center">
+
+[![한국어](https://img.shields.io/badge/Language-한국어_(Korean)-2563eb?style=for-the-badge)](README.md)
+[![English](https://img.shields.io/badge/Language-English-64748b?style=for-the-badge)](README.en.md)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-10b981?style=for-the-badge)](LICENSE)
+
+**🌐 문서 언어 전환 (Language Toggle)**: **[🇰🇷 한국어 (현재 문서)](README.md)** | **[🇺🇸 Read in English](README.en.md)**
+
+</div>
+
 단 한 장 또는 연속된 여러 장(`1~N`장 가변 프레임 / 주행 영상)의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 입력으로부터 **고정된 카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, **실측 광학 중심 $(c_x, c_y)$ 고정**, 방사·나눗셈·**F-theta 등거리/다항식 왜곡** $k_1 \dots k_4$ ) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$ )를 자동으로 추론·합의하여 `calibration.json`으로 출력하고, **보정에 쓰지 않은(Held-out) 프레임에서 화면 중앙(Center)과 가장자리(Edge)의 재투영 오차를 분리 보고**한 뒤 **NVIDIA Alpamayo** 2차원 탑뷰(BEV) 경로 검증용 예시 사진(`_example_overlay.jpg`)을 생성합니다.
 
 ---
@@ -93,6 +103,8 @@ Z_{\text{metric}}(u,v) = m_{\text{scale}}\left(Z_{\text{aff}}(u,v) + s_{\text{fr
 > **\*주석 (`KITScenes-LongTail` 지상고 관련)**: `Voxel51/KITScenes-LongTail` 데이터셋은 카메라 내부 행렬 $K$와 회전 행렬 $R$은 캘리브레이션 원문(`verbatim_from_dataset`)을 제공하나, 지면 높이(`ground_z = -1.6m` → `h_cam = 1.415m`)는 데이터셋 카드에 명시된 추정치(`visual estimate`)입니다. 실제 촬영 차량(지붕 루프 타워 센서 리그)에서 `AutoCam-BEV`가 추론한 `h_cam ≈ 1.87m`와 광각 융합 화각(`~81.1°`)을 적용하면 아래 비교 이미지 우측 하단처럼 좌회전 교차로 실제 차선 중앙에 경로가 정확히 안착합니다.
 
 ![4개 공개 데이터셋 GT vs Zero-Shot 추론 비교](outputs/benchmark_gt_vs_pred.jpg)
+
+<sub><i>정성 비교 시각화 출처 (비영리 연구용 데이터셋): Cityscapes (Cordts et al., CVPR 2016), nuScenes (Caesar et al., CVPR 2020, CC BY-NC-SA 4.0), KITTI (Geiger et al., CVPR 2012, CC BY-NC-SA 3.0), KITScenes-LongTail (<a href="https://kitscenes.com">kitscenes.com</a>, CC BY-NC 4.0).</i></sub>
 
 <details>
 <summary><b>전체 12개 벤치마크 씬 개별 측정 결과 펼치기</b></summary>
@@ -195,6 +207,8 @@ autocam-bev/
 ├── samples/                   # 테스트용 전방 주행 영상 샘플 3종
 ├── outputs/                   # 추론된 JSON 캘리브레이션, 오버레이, 탑뷰 BEV, 벤치마크 비교 이미지
 ├── tests/                     # F-theta 역투영 정합성, 광학 중심 고정, 미사용 프레임 중앙/가장자리 오차 테스트
+├── README.md                  # 한국어 문서 (상단 언어 토글 포함)
+├── README.en.md               # 영어 문서 (상단 언어 토글 포함)
 ├── LICENSE                    # 본 저장소 소스 코드 라이선스 (Apache License 2.0)
 └── THIRD_PARTY_NOTICES.md     # 기반 모델·사전학습 가중치·런타임 패키지·데이터셋별 라이선스 및 고지문
 ```
@@ -316,4 +330,14 @@ uv_pixels, depth_m, valid_mask = locked_calib.project_bev_xy_to_image(xy_bev)
 | **기반 모델 (가중치)** | `GeoCalib` (**CC BY 4.0**), `AnyCalib` (**Apache-2.0**), `MoGe-2` (**MIT**) | **CC BY 4.0 / Apache-2.0 / MIT** | **가능** | **`GeoCalib` 가중치 사용·배포 시 `ETH Zurich` 출처 및 `CC BY 4.0` 링크 표기 필수** |
 | **Python 패키지** | `PyTorch`, `OpenCV`, `SciPy`, `NumPy`, `Kornia`, `FastAPI` 등 | **BSD-3-Clause / Apache-2.0 / MIT** | **가능** | 표준 오픈소스 저작권 고지 유지 |
 | **벤치마크 데이터셋** | `Cityscapes`, `nuScenes`, `KITTI`, `KITScenes-LongTail` *(평가 스크립트 전용)* | **비영리 연구 전용 (`NC`)** | **불가** | `benchmarks/` 재현 시에만 사용 (상용 패키징 시 벤치마크 데이터·시각화 제외) |
+
+---
+
+## 9. 참고 문헌 및 데이터셋 출처 (Acknowledgements & References)
+
+- **GeoCalib**: A. Veicht, P.-E. Sarlin, P. Lindenberger, and M. Pollefeys, *"GeoCalib: Learning Single-image Calibration with Geometric Optimization"*, ECCV 2024 (`https://github.com/cvg/GeoCalib`).
+- **AnyCalib**: J. Tirado-Garín and J. Civera, *"AnyCalib: On-Manifold Learning for Model-Agnostic Single-View Camera Calibration"*, ICCV 2025 (`https://github.com/javrtg/AnyCalib`).
+- **MoGe / MoGe-2**: R. Wang et al., *"MoGe-2: Accurate Monocular Geometry with Metric Scale and Sharp Details"*, CVPR / arXiv 2025 (`https://github.com/microsoft/MoGe`).
+- **벤치마크 평가 데이터셋**: Cityscapes (*Cordts et al., CVPR 2016*, `https://www.cityscapes-dataset.com`), nuScenes (*Caesar et al., CVPR 2020*, `https://www.nuscenes.org`), KITTI (*Geiger et al., CVPR 2012*, `https://www.cvlibs.net/datasets/kitti/`), KITScenes-LongTail (*KIT-MRT*, `https://kitscenes.com`).
+
 

@@ -8,4 +8,16 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.idea/
+.vscode/
+.env
+.env.*
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
 .DS_Store
+
