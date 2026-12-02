@@ -6,25 +6,27 @@
   "intrinsics": {
     "width": 1376,
     "height": 768,
-    "fx": 1107.0480323544934,
-    "fy": 1107.0480323544934,
+    "fx": 1056.139048049165,
+    "fy": 1056.139048049165,
     "cx": 687.9999389648438,
     "cy": 384.0,
     "distortion_model": "simple_radial",
-    "k1": -0.016929300501942635,
+    "k1": -0.01673039048910141,
     "k2": 0.0,
-    "hfov_deg": 63.72,
-    "vfov_deg": 38.26,
-    "dfov_deg": 70.88,
+    "k3": 0.0,
+    "k4": 0.0,
+    "hfov_deg": 66.542,
+    "vfov_deg": 40.043,
+    "dfov_deg": 73.972,
     "K": [
       [
-        1107.0480323544934,
+        1056.139048049165,
         0.0,
         687.9999389648438
       ],
       [
         0.0,
-        1107.0480323544934,
+        1056.139048049165,
         384.0
       ],
       [
@@ -35,106 +37,122 @@
     ]
   },
   "extrinsics": {
-    "height_m": 1.6866010870462067,
-    "lateral_offset_m": -0.10000000000000031,
+    "height_m": 1.6837312456622195,
+    "lateral_offset_m": 0.0,
     "longitudinal_offset_m": 1.5,
-    "pitch_down_deg": 1.2033019384738406,
-    "roll_deg": 0.24878841523888878,
-    "yaw_left_deg": 1.5808424876207676,
+    "pitch_down_deg": 1.2434298100648498,
+    "roll_deg": 0.24829560459939942,
+    "yaw_left_deg": 1.665163030833754,
     "t_cam_in_ego_m": [
       1.5,
-      -0.10000000000000031,
-      1.6866010870462067
+      0.0,
+      1.6837312456622195
     ],
     "R_ego_to_cam": [
       [
-        0.027495994906355025,
-        -0.9996124870150606,
-        -0.004341205785855407
+        0.028964213949757678,
+        -0.9995710597010387,
+        -0.004332541796146045
       ],
       [
-        -0.021111635315778452,
-        0.003761179613342094,
-        -0.9997700497525468
+        -0.02181680008652477,
+        0.0037011620175648884,
+        -0.9997551343372558
       ],
       [
-        0.9993989539310132,
-        0.027581322148904058,
-        -0.02100003690746994
+        0.9993423345101804,
+        0.029051643806546037,
+        -0.02170024073323381
       ]
     ],
     "t_ego_to_cam": [
-      -0.13388335866352388,
-      1.7182568236438875,
-      -1.4609216136054801
+      -0.036151484929327904,
+      1.7160441578246546,
+      -1.4624761284043328
     ],
     "H_bev_to_pinhole": [
       [
-        -491.4882493884967,
-        744.4910656279094,
-        789.4532321416606
+        -491.0423415115282,
+        708.181472619618,
+        714.1070282617353
       ],
       [
-        -246.69195158523803,
-        -10.099812377370942,
-        -918.0498964349857
+        -246.64052627690018,
+        -10.300867589583936,
+        -855.2552658159971
       ],
       [
-        -0.6840880062445975,
-        -0.018879399067027805,
+        -0.68332215145319,
+        -0.019864696074214545,
         1.0
       ]
     ],
     "forward_vanishing_point_uv": [
-      718.46,
-      360.61
+      718.61,
+      360.94
     ],
     "horizon_line_uv": [
       [
         0.0,
-        363.73
+        364.06
       ],
       [
         1376.0,
-        357.76
+        358.09
       ]
     ]
   },
   "diagnostics": {
-    "geocalib_hfov_deg": 68.019,
-    "geocalib_vfov_deg": 41.273,
-    "geocalib_vfov_uncertainty_deg": 28.24,
-    "geocalib_pitch_down_deg": 0.855,
-    "geocalib_pitch_uncertainty_deg": 1.889,
-    "geocalib_roll_deg": 0.323,
-    "geocalib_roll_uncertainty_deg": 0.774,
+    "geocalib_hfov_deg": 67.79,
+    "geocalib_vfov_deg": 41.11,
+    "geocalib_vfov_uncertainty_deg": 28.09,
+    "geocalib_pitch_down_deg": 0.853,
+    "geocalib_pitch_uncertainty_deg": 1.885,
+    "geocalib_roll_deg": 0.328,
+    "geocalib_roll_uncertainty_deg": 0.775,
     "moge_hfov_deg": 63.669,
-    "road_plane_inlier_ratio": 0.9624,
-    "road_plane_inlier_count": 59938,
-    "road_plane_rmse_m": 0.0178,
-    "road_height_raw_m": 1.7185,
+    "anycalib_hfov_deg": 65.715,
+    "sequential_foe_yaw_deg": null,
+    "principal_point_source": "estimated",
+    "wide_angle_rectified_pass": false,
+    "road_plane_inlier_ratio": 0.9617,
+    "road_plane_inlier_count": 60094,
+    "road_plane_rmse_m": 0.0179,
+    "road_height_raw_m": 1.7177,
     "vanishing_point_uv": [
-      722.63,
-      360.6
+      722.8,
+      360.93
     ],
-    "vp_inlier_segments": 34,
+    "vp_inlier_segments": 33,
     "vp_total_segments": 69,
     "vp_confidence": 1.0,
-    "estimated_lane_width_m": 3.0,
-    "left_lane_y_m": 1.6,
-    "right_lane_y_m": -1.4,
+    "estimated_lane_width_m": null,
+    "left_lane_y_m": null,
+    "right_lane_y_m": null,
     "lane_scale_factor_applied": 1.0,
     "horizon_uv_left_right": [
       [
         0.0,
-        363.73
+        364.06
       ],
       [
         1376.0,
-        357.76
+        358.09
       ]
     ],
     "overall_confidence": 0.7,
+    "num_frames_used": 1,
+    "representative_frame_index": 0,
+    "frame_dispersion": null,
+    "heldout_reprojection": null,
+    "timing_ms": {
+      "geocalib_ms": 6147.59,
+      "anycalib_ms": 4916.53,
+      "moge_forward_ms": 5146.51,
+      "road_plane_ransac_ms": 93.16,
+      "lane_vp_bev_ms": 205.63,
+      "total_ms": 16511.41
+    },
     "notes": []
   }
 }
