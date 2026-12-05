@@ -25,7 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
-benchmark = ["requests>=2.31", "tqdm>=4.66", "matplotlib>=3.8"]
+benchmark = ["requests>=2.31", "tqdm>=4.66", "matplotlib>=3.8", "pyarrow>=16"]
 
 [project.urls]
 Homepage = "https://github.com/BinnHong/autocam-bev"
@@ -34,6 +34,12 @@ Issues = "https://github.com/BinnHong/autocam-bev/issues"
 
 [project.scripts]
 autocam-bev = "autocam_bev.cli:main"
+autocam-bev-refine = "autocam_bev.refine_cli:main"
+autocam-bev-fit-fov = "autocam_bev.fov_profile_cli:main"
+autocam-bev-track-road = "autocam_bev.road_tracking_cli:main"
+autocam-bev-prepare-nim = "autocam_bev.nim_prepare_cli:main"
+autocam-bev-query-nim = "autocam_bev.nim_cli:main"
+autocam-bev-evaluate-nim = "autocam_bev.nim_evaluate_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -42,5 +48,6 @@ include = ["autocam_bev*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["third_party", ".venv", "venv", "build", "dist"]
+markers = ["model_integration: needs the pretrained calibration networks and their checkpoints"]
 
 

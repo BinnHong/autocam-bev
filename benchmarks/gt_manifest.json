@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "datasets": {
+    "Cityscapes": {
+      "source": "https://raw.githubusercontent.com/sakaridis/fog_simulation-SFSU_synthetic/8048e2ea208bd797ef2298e6b50f0d4e3a1b77a3/data/demos",
+      "intrinsics": "Camera metadata supplied with the demo frames",
+      "extrinsics": "Camera metadata supplied with the demo frames",
+      "trajectory_source": "Synthetic flat-ground ego centerline"
+    },
+    "nuScenes": {
+      "source": "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/fe25f7a51d36e3702f961e198894580d83c4387b/demo/data/nuscenes",
+      "intrinsics": "CAM_FRONT projection matrix from the curated demo metadata",
+      "extrinsics": "CAM_FRONT camera-to-ego transform from the same metadata",
+      "trajectory_source": "Synthetic flat-ground ego centerline"
+    },
+    "KITTI": {
+      "source": "https://raw.githubusercontent.com/kuixu/kitti_object_vis/12ce0a2348f6e1405c502bf32e51d76d3a970396/data/object/training",
+      "heldout_source": "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/fe25f7a51d36e3702f961e198894580d83c4387b/demo/data/kitti",
+      "intrinsics": "Rectified left color camera projection matrix",
+      "orientation_and_height": "Road plane fitted from the paired Velodyne points plus the projected Velodyne forward axis",
+      "offset_priors_m": {"longitudinal": 1.5, "lateral": 0.06},
+      "trajectory_source": "Synthetic flat-ground ego centerline"
+    },
+    "KITScenes": {
+      "source": "Voxel51/KITScenes-LongTail",
+      "revision": "8e983bee36ebbc26c6d53655a7cf1ebeb8873a3c",
+      "intrinsics": "Dataset front-camera K resized from native stills to the released video dimensions",
+      "extrinsics": "Dataset front-camera R and t transformed to the ground-referenced frame",
+      "assumed_lidar_height_m": 1.6,
+      "height_status": "Derived using an approximate dataset road elevation",
+      "trajectory_source": "Dataset expert_like trajectory projected with the flat-ground approximation",
+      "legacy_height_override_m": 1.87,
+      "legacy_height_override_status": "Unverified, optional sensitivity analysis only"
+    }
+  }
+}

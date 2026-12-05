@@ -34,6 +34,7 @@ class Trajectory2D:
     probability: float = 1.0
     reasoning_trace: Optional[str] = None
     vehicle_width_m: float = 1.85
+    preserve_yaw_on_densify: bool = False
 
     def __post_init__(self) -> None:
         arr = np.asarray(self.xy, dtype=np.float64)
@@ -82,14 +83,19 @@ class Trajectory2D:
         y_new = np.interp(s_new, s, self.xy[:, 1])
         t_new = np.interp(s_new, s, self.timestamps_s) if self.timestamps_s is not None else None
         xy_new = np.column_stack([x_new, y_new])
+        yaw_new = (
+            np.interp(s_new, s, np.unwrap(self.yaw_rad))
+            if self.preserve_yaw_on_densify else self._estimate_headings(xy_new)
+        )
         return Trajectory2D(
             xy=xy_new,
-            yaw_rad=self._estimate_headings(xy_new),
+            yaw_rad=yaw_new,
             timestamps_s=t_new,
             label=self.label,
             probability=self.probability,
             reasoning_trace=self.reasoning_trace,
             vehicle_width_m=self.vehicle_width_m,
+            preserve_yaw_on_densify=self.preserve_yaw_on_densify,
         )
 
     def corridor_boundaries(
@@ -206,6 +212,12 @@ def load_trajectories(
 
     if isinstance(source, dict):
         conv = source.get("coord_convention", coord_convention)
+        if "pred_trajectories" in source:
+            from .integrations.alpamayo import load_nim_trajectories
+
+            if conv != "iso8855_x_fwd_y_left":
+                raise ValueError("Alpamayo NIM trajectories use ISO-8855 ego coordinates.")
+            return load_nim_trajectories(source)
         if "trajectories" in source:
             out: List[Trajectory2D] = []
             for idx, item in enumerate(source["trajectories"]):

@@ -75,6 +75,7 @@
 | `uvicorn` | `>= 0.29` | **BSD-3-Clause** | |
 | `python-multipart` | `>= 0.0.9` | **Apache-2.0** | |
 | `Pillow` | 런타임 보조 | **MIT-CMU (HPND)** | |
+| `pyarrow` | `>= 16`, 선택적 벤치마크 의존성 | **Apache-2.0** | NCF의 Parquet 센서 기록을 읽는 데 사용 |
 | `matplotlib` | 벤치마크/시각화 보조 | **PSF 기반 Matplotlib License** | BSD 호환 관대한 라이선스 |
 | `pytest` | 테스트 전용 | **MIT** | |
 
@@ -85,7 +86,7 @@
 ## 4. 외부 연동 규격 및 벤치마크 데이터셋 주의사항
 
 ### 4.1 NVIDIA Alpamayo 연동 관련 (`NVlabs/alpamayo`)
-- `autocam-bev`는 NVIDIA Alpamayo의 코드나 가중치를 포함하지 않으며, ISO-8855 표준 자차 좌표계(`+X` 전방, `+Y` 좌측) 상의 2차원 `(x, y)` 경로 좌표 배열을 입력받아 투영합니다.
+- `autocam-bev`는 ISO-8855 자차 좌표계의 경로를 투영하고 별도 배포된 Alpamayo 2 Super NIM 서버의 요청·응답을 처리합니다. 서버를 배포할 때는 NVIDIA의 지원 환경과 해당 모델 약관을 따릅니다. [Alpamayo NIM 문서](https://docs.nvidia.com/nim/alpamayo/overview)
 - 만약 별도로 **NVIDIA Alpamayo (`nvidia/Alpamayo-R1-10B` / `Alpamayo 1`)** 모델 자체를 구동하는 경우:
   - 추론 코드(`NVlabs/alpamayo`): **Apache License 2.0**
   - 모델 가중치: **OpenMDW-1.1** (NVIDIA Hugging Face 모델 카드 약관 참조)
@@ -108,6 +109,11 @@
 - `samples/traffic_street.jpg`: `microsoft/MoGe` 공식 저장소 예제(`example_images/03_Traffic.jpg`)에서 가져온 데모 테스트 이미지입니다.
 
 > **상업 배포 시 권고 사항**: 상업 제품이나 사내 상용 파이프라인으로 본 저장소를 패키징할 때는 `autocam_bev/` 핵심 라이브러리만 배포하고, 비영리 데이터셋 시각화가 담긴 `outputs/benchmark_gt_vs_pred.jpg`, 외부 데모 이미지 `samples/traffic_street.jpg`(`outputs/traffic_street_*` 포함), 및 `third_party/benchmark_cache/` 폴더는 배포 패키지에서 제외하시기 바랍니다.
+
+### 4.4 실측 캘리브레이션 및 궤적 평가 데이터
+
+- **ACFR VLP-16**의 카메라·LiDAR 체커보드 기록은 Tsai 등의 *Optimising the Selection of Samples for Robust Lidar Camera Calibration* (ITSC 2021)에 근거합니다. 재현에 사용한 리비전을 고정했습니다. [ACFR 데이터](https://github.com/acfr/cam_lidar_calibration/tree/ecda574ed902913fbc2ae50f92ad3356f318431c/data/vlp)
+- **NCF**의 원본 카메라 영상, 렌즈 보정값, LiDAR 및 자차 자세 기록은 광각·도로 자세·궤적 평가에 사용됩니다. 데이터와 영상은 해당 데이터셋 카드의 조건에 따라 로컬에서 준비합니다. [NCF 데이터셋 카드](https://huggingface.co/datasets/JocelynW/NCF)
 
 ---
 

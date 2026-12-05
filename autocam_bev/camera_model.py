@@ -604,6 +604,10 @@ class CalibrationDiagnostics:
     heldout_reprojection: Optional[Dict[str, Any]] = None
     timing_ms: Dict[str, float] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
+    parameter_sources: Optional[Dict[str, Dict[str, str]]] = None
+    joint_refinement: Optional[Dict[str, Any]] = None
+    fov_fusion: Optional[str] = None
+    road_plane_normal_cam: Optional[Tuple[float, float, float]] = None
 
 
 @dataclass
@@ -708,6 +712,10 @@ class CalibrationResult:
         H = self.ground_homography_bev_to_pinhole()
         vp = self.forward_vanishing_point_uv()
         h_left, h_right = self.horizon_segment_uv()
+        diagnostics = asdict(self.diagnostics)
+        for name in ("parameter_sources", "joint_refinement", "fov_fusion", "road_plane_normal_cam"):
+            if diagnostics[name] is None:
+                diagnostics.pop(name)
         return {
             "coordinate_convention": {
                 "ego_frame": "ISO-8855 (+X forward, +Y left, +Z up, ground at Z=0)",
@@ -729,7 +737,7 @@ class CalibrationResult:
                 "forward_vanishing_point_uv": [round(vp[0], 2), round(vp[1], 2)],
                 "horizon_line_uv": [[round(h_left[0], 2), round(h_left[1], 2)], [round(h_right[0], 2), round(h_right[1], 2)]],
             },
-            "diagnostics": asdict(self.diagnostics),
+            "diagnostics": diagnostics,
         }
 
     def save_json(self, path: str) -> None:

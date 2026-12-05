@@ -12,6 +12,17 @@
 
 단 한 장 또는 연속된 여러 장(`1~N`장 가변 프레임 / 주행 영상)의 전방 차량 카메라(블랙박스, 자율주행 전방 광각/표준 카메라) 입력으로부터 **고정된 카메라 내부 파라미터**(화각 FoV, 초점거리 $f_x$, $f_y$, **실측 광학 중심 $(c_x, c_y)$ 고정**, 방사·나눗셈·**F-theta 등거리/다항식 왜곡** $k_1 \dots k_4$ ) 및 **외부 설치 파라미터**(설치 높이 $h_{\text{cam}}$, 상하 Pitch, 좌우 Roll, 주행축 대비 Yaw, 차선 중심 대비 횡방향 설치 오프셋 $t_y$ )를 자동으로 추론·합의하여 `calibration.json`으로 출력하고, **보정에 쓰지 않은(Held-out) 프레임에서 화면 중앙(Center)과 가장자리(Edge)의 재투영 오차를 분리 보고**한 뒤 **NVIDIA Alpamayo** 2차원 탑뷰(BEV) 경로 검증용 예시 사진(`_example_overlay.jpg`)을 생성합니다.
 
+## v0.4 이후 구현과 검증
+
+| 로드맵 | 구현 및 검증 범위 |
+| --- | --- |
+| v0.4 평가 프로토콜 | 기준 캘리브레이션과 유효 투영률을 기록합니다. 4개 데이터셋의 12개 장면에서 기준점 284개 중 282개를 투영했고, 장면별 평균 경로 재투영 오차의 평균은 43.12 px였습니다. [평가 프로토콜](benchmarks/PROTOCOL.md) |
+| v0.5 공동 최적화 | `autocam-bev-refine`으로 관측 가능성을 확인하고 피팅 공분산을 투영에 전달합니다. ACFR 고정 리그의 홀드아웃 8장에서 재투영 RMSE는 13.68 px에서 5.44 px로 줄었습니다. [실측 대응점 검증](docs/CALIBRATION.md#validate-joint-refinement-on-measured-camera-and-lidar-pairs) |
+| v0.6 광각 및 자세 추적 | 약 120°인 실제 영상 3개에서 자동 F-theta의 평균 시선 오차는 12.66–17.43°, 실측 광학 중심을 입력했을 때는 1.46–4.96°였습니다. LiDAR 비교에서 자세 필터는 두 주행 구간의 피치 오차를 줄였고, 롤 오차의 변화는 구간에 따라 달랐습니다. [광각 및 도로 자세 검증](docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose) |
+| v1.0 Alpamayo 연동 | NIM 요청 생성, 응답 처리, BEV 오버레이, 실측 경로 채점을 구현했습니다. 모의 서버와 주행 기록으로 검증했으며, 실제 모델 추론과 성능 평가는 접근 가능한 NIM 서버가 필요합니다. [Alpamayo 연동과 검증](docs/CALIBRATION.md#load-an-alpamayo-nim-trajectory-response) |
+
+`autocam_bev.calibrator`가 공개 Python 진입점을 제공하며, 모델 추론, 기하 추정, 단일·다중 프레임 처리와 최적화는 `autocam_bev/calibration/`에서 담당합니다. [설치 및 실행](#6-로컬-pc-설치-및-빠른-실행-방법)
+
 ---
 
 ## 1. 관련 연구 및 오픈소스 서치 요약
@@ -84,6 +95,8 @@ Z_{\text{metric}}(u,v) = m_{\text{scale}}\left(Z_{\text{aff}}(u,v) + s_{\text{fr
 
 ## 3. 공개 캘리브레이션 데이터셋 기반 정량 성능 검증 (Zero-Shot Benchmark)
 
+아래 표와 그림은 **v0.3의 기록**입니다. 당시 경로 재투영 평가는 GT의 전후 오프셋을 예측에 제공했고, KITScenes 합성 광각 검증에는 카메라 높이 1.87m를 사용했습니다. 현재 평가는 예측을 그대로 평가한 결과와 GT 오프셋을 제공한 결과를 구분하고, KITScenes에서 데이터셋 기준 높이를 보존합니다. [평가 프로토콜](benchmarks/PROTOCOL.md)
+
 사전 학습이나 데이터셋별 튜닝 없이 **동일한 기본 설정(`pinhole`, Zero-Shot)** 으로 실제 차량 센서 캘리브레이션 Ground-Truth가 공개된 **4개 자율주행 벤치마크(총 12개 실주행 씬, 수평 화각 `48.6° ~ 87.2°`, 설치 높이 `1.18m ~ 1.70m`)** 에서 추론 정확도 및 **BEV 경로 오버레이 픽셀 재투영 오차(Reprojection Error)** 를 측정했습니다.
 
 - **비교 베이스라인 (`GeoCalib-Only + Fixed Prior`)**: 단일 영상 캘리브레이션 SOTA인 `GeoCalib`으로 화각·중력(Pitch/Roll)만 추론하고, 미지 스케일인 높이는 고정 사전값(`h = 1.50m`, `Yaw = 0°`, `t_y = 0m`)을 사용한 경우
@@ -126,9 +139,9 @@ Z_{\text{metric}}(u,v) = m_{\text{scale}}\left(Z_{\text{aff}}(u,v) + s_{\text{fr
 
 </details>
 
-벤치마크 및 속도 프로파일링 재현 명령어:
+현재 평가 프로토콜로 벤치마크와 속도 측정 실행
 ```bash
-PYTHONPATH=. .venv/bin/python benchmarks/evaluate_datasets.py
+.venv/bin/python -m benchmarks.evaluate_datasets
 ```
 
 ### 3.2 광각 F-theta & 실측 광학 중심 다중 프레임 보정 — 미사용(Held-out) 프레임 중앙 vs 가장자리 오차 검증
@@ -150,9 +163,9 @@ PYTHONPATH=. .venv/bin/python benchmarks/evaluate_datasets.py
 > 1. **실측 광학 중심 `(cx, cy)` 고정 + 무손실 언크롭 `AnyCalib` 융합 효과**: 비대칭 광학 중심을 고정 정렬하고 파노라마 무손실 패딩 광선장을 결합하면 미사용 프레임 화면 중앙 오차가 **`0.75%W ~ 1.54%W`(`9.28 px ~ 24.72 px`)** 수준까지 감소합니다.
 > 2. **Tikhonov 정규화 `f_theta` 다중 프레임 보정 효과**: 실측 광학 중심만 지정하고 `pinhole`을 유지하면 주변부에서 $\tan\theta$ 발산으로 인해 가장자리/중앙 오차 비율이 `4.79×`까지 치솟지만, **`f_theta` 렌즈 모델과 Tikhonov 광선 피팅을 결합하면 미사용 프레임 가장자리 오차가 `210.83 px → 31.25 px (-85.2%↓, 1.95%W)`로 급감**하며 가장자리/중앙 비율이 **`1.26×`** 로 균일해집니다.
 
-미사용 프레임 중앙/가장자리 벤치마크 재현 명령어:
+현재 평가 프로토콜로 미사용 프레임 중앙과 가장자리 검증
 ```bash
-PYTHONPATH=. .venv/bin/python benchmarks/evaluate_wide_angle_heldout.py
+.venv/bin/python -m benchmarks.evaluate_wide_angle_heldout
 ```
 
 ---
@@ -193,7 +206,9 @@ PYTHONPATH=. .venv/bin/python benchmarks/evaluate_wide_angle_heldout.py
 autocam-bev/
 ├── autocam_bev/
 │   ├── camera_model.py        # Pinhole / Radial / Divisional / F-theta 렌즈 투영·역투영 및 광학 중심 정류 기하
-│   ├── calibrator.py          # 3중 기반 모델(GeoCalib+AnyCalib+MoGe-2) + Tikhonov F-theta + Dolly-Zoom 다중 프레임 합의 엔진
+│   ├── calibrator.py          # 공개 캘리브레이션 인터페이스
+│   ├── calibration/          # 모델 추론, 기하 추정, 프레임 합의, 공동 최적화, 자세 추적
+│   ├── integrations/         # Alpamayo NIM 요청, 응답, 경로 평가
 │   ├── evaluation.py          # 보정 미사용(Held-out) 프레임 화면 중앙(Center) vs 가장자리(Edge) 재투영 오차 평가기
 │   ├── trajectory.py          # Alpamayo (x,y,yaw) / (accel,curvature) 롤아웃 및 다중 경로 로더
 │   ├── overlay.py             # F-theta 곡면 수평선, 3D 깊이 차폐 AR 주행 카펫, IPM 탑뷰, 2x2 진단 렌더러
@@ -202,8 +217,11 @@ autocam-bev/
 ├── benchmarks/
 │   ├── evaluate_datasets.py           # Cityscapes / nuScenes / KITTI / KITScenes 단일 프레임 정량 벤치마크
 │   ├── evaluate_wide_angle_heldout.py # 광각 F-theta & 실측 광학 중심 다중 프레임 보정 -> 미사용 프레임 중앙/가장자리 평가
-│   ├── benchmark_results.json         # 12개 실주행 씬 및 프리셋별 지연 시간 원시 데이터
-│   └── wide_angle_heldout_results.json# 미사용(Held-out) 프레임 중앙 vs 가장자리 절제 실험(Ablation) 결과
+│   ├── evaluate_acfr_refinement.py    # 실측 카메라·LiDAR 대응점의 공동 최적화 검증
+│   ├── evaluate_ncf.py                # 실제 광각 렌즈와 시각 정렬 LiDAR 자세 검증
+│   ├── evaluate_ncf_trajectory.py     # 실측 자차 경로에 대한 NIM 응답 및 등속 기준선 평가
+│   ├── PROTOCOL.md                    # 기준 데이터, 지표와 재현 방법
+│   └── results/                      # 실행 시 생성되는 평가 결과
 ├── samples/                   # 테스트용 전방 주행 영상 샘플 3종
 ├── outputs/                   # 추론된 JSON 캘리브레이션, 오버레이, 탑뷰 BEV, 벤치마크 비교 이미지
 ├── tests/                     # F-theta 역투영 정합성, 광학 중심 고정, 미사용 프레임 중앙/가장자리 오차 테스트

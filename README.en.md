@@ -12,6 +12,17 @@
 
 Given a single image or a variable sequence of `1..N` frames (or driving video) from a forward-facing automotive camera (dashcam, standard ADAS camera, or wide-angle rig), **AutoCam-BEV** automatically infers and locks **camera intrinsics** — horizontal/vertical FoV, focal lengths $f_x$ and $f_y$, **locked measured optical center** $(c_x, c_y)$, and radial, divisional, or **equidistant/polynomial F-theta distortion** $k_1 \dots k_4$ — together with **ground-referenced extrinsics** — mounting height $h_{\text{cam}}$, Pitch, Roll, ego-axis Yaw, and lateral lane-center offset $t_y$ — into `calibration.json`. It also **separately reports Center vs. Edge 3D-to-2D reprojection errors on held-out frames not used during calibration**, and renders **NVIDIA Alpamayo** 2D bird's-eye-view (BEV) trajectory verification overlays (`_example_overlay.jpg`).
 
+## Implementation and validation since v0.4
+
+| Roadmap stage | Implementation and validation |
+| --- | --- |
+| v0.4 evaluation protocol | Reports preserve reference calibrations and count valid projections. Across 12 scenes in four datasets, 282 of 284 reference points projected successfully, and mean scene-level trajectory reprojection error was 43.12 px. [Benchmark protocol](benchmarks/PROTOCOL.md) |
+| v0.5 joint refinement | `autocam-bev-refine` checks observability and supports propagating fit covariance into pixel projections. Reprojection RMSE fell from 13.68 px to 5.44 px on eight held-out placements with one stationary ACFR rig. [Measured-correspondence validation](docs/CALIBRATION.md#validate-joint-refinement-on-measured-camera-and-lidar-pairs) |
+| v0.6 wide-angle validation and road tracking | Across three physical captures near 120°, mean ray error was 12.66–17.43° with automatic F-theta calibration and 1.46–4.96° with the measured optical centre. Against LiDAR, the filter reduced pitch error in both additional driving windows, and roll error varied by window. [Wide-angle and road-pose validation](docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose) |
+| v1.0 Alpamayo integration | Prepares NIM requests, reads responses, renders BEV overlays, and scores paths against recorded motion. The workflow was verified with a simulated server and recorded driving data. Live inference and prediction evaluation require access to a NIM server. [Alpamayo integration and validation](docs/CALIBRATION.md#load-an-alpamayo-nim-trajectory-response) |
+
+`autocam_bev.calibrator` provides the public Python interface. The `autocam_bev/calibration/` package handles model inference, geometry, single-frame and sequence calibration, and refinement. [Calibration guide](docs/CALIBRATION.md)
+
 ---
 
 ## 1. Related Work & Tri-Foundation Architecture
@@ -84,6 +95,8 @@ Z_{\text{metric}}(u,v) = m_{\text{scale}}\left(Z_{\text{aff}}(u,v) + s_{\text{fr
 
 ## 3. Quantitative Zero-Shot Calibration Benchmark
 
+The tables and figures below are **v0.3 snapshots**. Those runs supplied the reference longitudinal offset during trajectory reprojection and used a 1.87 m reference height in the synthetic KITScenes wide-angle case. The current protocol reports strict and conditional trajectory metrics separately and preserves the dataset-derived KITScenes reference height. [Benchmark protocol](benchmarks/PROTOCOL.md)
+
 Without dataset-specific fine-tuning or per-rig hyperparameters (**single shared default configuration**, `pinhole`, Zero-Shot), we evaluate parameter accuracy and **BEV trajectory pixel reprojection error** across **4 public autonomous-driving benchmarks with sensor calibration ground truth (12 real driving scenes spanning `48.6° – 87.2°` HFoV and `1.18m – 1.70m` mounting height)**.
 
 - **Baseline (`GeoCalib-Only + Fixed Prior`)**: Uses SOTA single-image `GeoCalib` for FoV and gravity (Pitch/Roll), paired with a fixed canonical automotive mounting prior (`h = 1.50m`, `Yaw = 0°`, `t_y = 0m`).
@@ -128,7 +141,7 @@ Without dataset-specific fine-tuning or per-rig hyperparameters (**single shared
 
 Reproduce the 4-dataset benchmark and latency profile:
 ```bash
-PYTHONPATH=. .venv/bin/python benchmarks/evaluate_datasets.py
+.venv/bin/python -m benchmarks.evaluate_datasets
 ```
 
 ### 3.2 Wide-Angle F-theta & Measured Optical Center Multi-Frame Calibration — Held-Out Center vs. Edge Ablation
@@ -150,9 +163,9 @@ On **held-out frames strictly excluded from calibration**, we separately measure
 > 1. **Locked Measured Optical Center `(cx, cy)` + Uncropped `AnyCalib` Fusion**: Locking asymmetric principal points and fusing lossless padded ray fields reduces held-out Center reprojection error down to **`0.75%W – 1.54%W` (`9.28 px – 24.72 px`)**.
 > 2. **Tikhonov-Regularized `f_theta` Multi-Frame Calibration**: Locking the optical center while keeping a `pinhole` model leaves peripheral $\tan\theta$ divergence intact (`4.79×` Edge/Center ratio), whereas **combining the `f_theta` lens model with Tikhonov ray fitting slashes held-out Edge error from `210.83 px → 31.25 px (-85.2%↓, 1.95%W)`** and flattens the Edge/Center ratio to **`1.26×`**.
 
-Reproduce the held-out Center vs. Edge ablation benchmark:
+Run the held-out center and edge evaluation with the current protocol.
 ```bash
-PYTHONPATH=. .venv/bin/python benchmarks/evaluate_wide_angle_heldout.py
+.venv/bin/python -m benchmarks.evaluate_wide_angle_heldout
 ```
 
 ---
@@ -193,7 +206,9 @@ PYTHONPATH=. .venv/bin/python benchmarks/evaluate_wide_angle_heldout.py
 autocam-bev/
 ├── autocam_bev/
 │   ├── camera_model.py        # Pinhole / Radial / Divisional / F-theta projection, unprojection & center rectification
-│   ├── calibrator.py          # Tri-Foundation (GeoCalib+AnyCalib+MoGe-2) + Tikhonov F-theta + Dolly-Zoom consensus engine
+│   ├── calibrator.py          # Public calibration interface
+│   ├── calibration/          # Model inference, geometry, sequence consensus, joint refinement and road tracking
+│   ├── integrations/         # Alpamayo NIM requests, responses and trajectory scoring
 │   ├── evaluation.py          # Held-out frame Center vs. Edge 3D->2D reprojection error evaluator
 │   ├── trajectory.py          # Alpamayo (x,y,yaw) / (accel,curvature) rollout & multi-modal trajectory loader
 │   ├── overlay.py             # Curved F-theta horizon, 3D depth-occluded AR carpet, IPM top-view & 2x2 diagnostics
@@ -202,8 +217,11 @@ autocam-bev/
 ├── benchmarks/
 │   ├── evaluate_datasets.py           # Cityscapes / nuScenes / KITTI / KITScenes zero-shot benchmark
 │   ├── evaluate_wide_angle_heldout.py # Wide-angle F-theta & locked center multi-frame -> held-out Center/Edge ablation
-│   ├── benchmark_results.json         # Raw metrics across 12 driving scenes and latency presets
-│   └── wide_angle_heldout_results.json# Held-out Center vs. Edge ablation metrics
+│   ├── evaluate_acfr_refinement.py    # Joint refinement on measured camera–LiDAR correspondences
+│   ├── evaluate_ncf.py                # Physical wide-angle optics and time-aligned LiDAR attitude
+│   ├── evaluate_ncf_trajectory.py     # NIM responses and constant-velocity baseline against recorded ego motion
+│   ├── PROTOCOL.md                    # Reference data, metrics and reproduction
+│   └── results/                      # Reports generated by benchmark commands
 ├── samples/                   # 3 sample forward-facing driving scenes
 ├── outputs/                   # Inferred calibration JSONs, overlays, BEV top-views & benchmark comparison panel
 ├── tests/                     # Unit & integration tests for F-theta inverse, optical center lock & held-out evaluation

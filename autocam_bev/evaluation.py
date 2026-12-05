@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import json
 import math
 from pathlib import Path
@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 
 from .camera_model import CalibrationResult
+from .calibration.observations import ObservedFrame, parse_observed_frames, points_to_xyz
 
 
 @dataclass
@@ -24,6 +25,7 @@ class RegionReprojectionMetrics:
     median_px: Optional[float] = None
     p95_px: Optional[float] = None
     mean_pct_width: Optional[float] = None
+    max_px: Optional[float] = None
 
 
 @dataclass
@@ -39,9 +41,12 @@ class HeldOutEvaluationReport:
     overall: RegionReprojectionMetrics
     edge_to_center_ratio: Optional[float] = None
     per_frame: List[Dict[str, Any]] = field(default_factory=list)
+    reference_type: Optional[str] = None
+    longitudinal_origin_aligned: Optional[bool] = None
+    coverage: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        report = {
             "mode": self.mode,
             "num_heldout_frames": self.num_heldout_frames,
             "image_width": self.image_size[0],
@@ -53,6 +58,11 @@ class HeldOutEvaluationReport:
             "edge_to_center_ratio": self.edge_to_center_ratio,
             "per_frame": self.per_frame,
         }
+        for name in ("reference_type", "longitudinal_origin_aligned", "coverage"):
+            value = getattr(self, name)
+            if value is not None:
+                report[name] = value
+        return report
 
     def format_summary_lines(self) -> List[str]:
         def _fmt(m: RegionReprojectionMetrics) -> str:
@@ -69,6 +79,12 @@ class HeldOutEvaluationReport:
             f"    - Edge (가장자리) : {_fmt(self.edge)}",
             f"    - Overall (전체)  : {_fmt(self.overall)}",
         ]
+        if self.coverage is not None and "reference_points" in self.coverage:
+            lines.append(
+                f"    - Valid projections: {self.coverage['valid_projections']}/"
+                f"{self.coverage['reference_points']} reference points "
+                f"({self.coverage['in_frame_predictions']} inside image)"
+            )
         return lines
 
 
@@ -87,6 +103,7 @@ def _compute_region_metrics(errors_px: np.ndarray, width: int) -> RegionReprojec
         median_px=round(med_v, 3),
         p95_px=round(p95_v, 3),
         mean_pct_width=round(mean_v / max(width, 1) * 100.0, 3),
+        max_px=round(float(np.max(e)), 3),
     )
 
 
@@ -169,6 +186,107 @@ def make_wide_ground_eval_grid(
     return np.vstack(pts)
 
 
+def _inside_image(
+    uv: np.ndarray, width: int, height: int, margin: int = 0
+) -> np.ndarray:
+    return (
+        (uv[:, 0] >= margin)
+        & (uv[:, 0] < width - margin)
+        & (uv[:, 1] >= margin)
+        & (uv[:, 1] < height - margin)
+    )
+
+
+def _ratio(numerator: int, denominator: int) -> Optional[float]:
+    return numerator / denominator if denominator else None
+
+
+def _coverage_rates(counts: Dict[str, int]) -> Dict[str, Any]:
+    return {
+        **counts,
+        "valid_projection_rate": _ratio(counts["valid_projections"], counts["reference_points"]),
+        "in_frame_prediction_rate": _ratio(counts["in_frame_predictions"], counts["reference_points"]),
+        "rejection_rate": _ratio(counts["invalid_projections"], counts["reference_points"]),
+    }
+
+
+def _summarize_reference_projections(
+    frames: Sequence[Tuple[str, np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    width: int,
+    height: int,
+    center_radius_ratio: float,
+    reference_type: str,
+    longitudinal_origin_aligned: bool,
+) -> HeldOutEvaluationReport:
+    total = dict.fromkeys(
+        ("input_points", "reference_points", "valid_projections", "in_frame_predictions", "invalid_projections"),
+        0,
+    )
+    frames_without_reference = 0
+    failed_frames = 0
+    center_errors: List[np.ndarray] = []
+    edge_errors: List[np.ndarray] = []
+    per_frame: List[Dict[str, Any]] = []
+
+    for label, uv_ref, ref_valid, uv_pred, pred_valid in frames:
+        valid = ref_valid & pred_valid
+        errors = np.linalg.norm(uv_pred[valid] - uv_ref[valid], axis=-1)
+        is_center = normalized_field_radius(uv_ref[valid], width, height) < center_radius_ratio
+        center_errors.append(errors[is_center])
+        edge_errors.append(errors[~is_center])
+
+        n_reference = int(np.count_nonzero(ref_valid))
+        n_valid = int(np.count_nonzero(valid))
+        counts = {
+            "input_points": len(uv_ref),
+            "reference_points": n_reference,
+            "valid_projections": n_valid,
+            "in_frame_predictions": int(np.count_nonzero(valid & _inside_image(uv_pred, width, height))),
+            "invalid_projections": n_reference - n_valid,
+        }
+        for name, count in counts.items():
+            total[name] += count
+        frames_without_reference += int(n_reference == 0)
+        failed_frames += int(n_reference > 0 and n_valid == 0)
+        per_frame.append({
+            "frame": label,
+            "center": asdict(_compute_region_metrics(center_errors[-1], width)),
+            "edge": asdict(_compute_region_metrics(edge_errors[-1], width)),
+            "overall": asdict(_compute_region_metrics(errors, width)),
+            "coverage": _coverage_rates(counts),
+        })
+
+    center = np.concatenate(center_errors) if center_errors else np.empty(0)
+    edge = np.concatenate(edge_errors) if edge_errors else np.empty(0)
+    center_summary = _compute_region_metrics(center, width)
+    edge_summary = _compute_region_metrics(edge, width)
+    center_mean, edge_mean = center_summary.mean_px, edge_summary.mean_px
+    edge_ratio = (
+        round(edge_mean / center_mean, 3)
+        if edge_mean is not None and center_mean is not None and center_mean > 1e-3
+        else None
+    )
+    return HeldOutEvaluationReport(
+        mode="ground_truth_3d_2d",
+        num_heldout_frames=len(frames),
+        image_size=(width, height),
+        center_radius_ratio=center_radius_ratio,
+        center=center_summary,
+        edge=edge_summary,
+        overall=_compute_region_metrics(np.concatenate([center, edge]), width),
+        edge_to_center_ratio=edge_ratio,
+        per_frame=per_frame,
+        reference_type=reference_type,
+        longitudinal_origin_aligned=longitudinal_origin_aligned,
+        coverage={
+            **_coverage_rates(total),
+            "frames_without_reference": frames_without_reference,
+            "failed_frames": failed_frames,
+            "failure_rate": _ratio(failed_frames, len(frames) - frames_without_reference),
+        },
+    )
+
+
 def evaluate_heldout_with_gt(
     pred_calib: CalibrationResult,
     heldout_gt_calibs: Sequence[CalibrationResult],
@@ -176,106 +294,53 @@ def evaluate_heldout_with_gt(
     eval_points_ego_list: Optional[Sequence[np.ndarray]] = None,
     center_radius_ratio: float = 0.50,
     align_longitudinal_origin: bool = True,
+    *,
+    min_depth_m: float = 1.2,
 ) -> HeldOutEvaluationReport:
-    """Evaluate 2D pixel reprojection error on held-out frames with Ground-Truth calibration,
-    reporting Center (`rho < center_radius_ratio`) and Edge (`rho >= center_radius_ratio`) separately.
-    """
+    """Compare predictions to reference-model projections of a synthetic grid or supplied 3D points."""
     if not heldout_gt_calibs:
         raise ValueError("heldout_gt_calibs must contain at least 1 held-out frame calibration.")
 
     w = pred_calib.intrinsics.width
     h = pred_calib.intrinsics.height
 
-    center_errs_all: List[np.ndarray] = []
-    edge_errs_all: List[np.ndarray] = []
-    per_frame_details: List[Dict[str, Any]] = []
+    frames = []
+    supplied_frames = 0
 
     for idx, gt_cal in enumerate(heldout_gt_calibs):
         lbl = heldout_labels[idx] if heldout_labels and idx < len(heldout_labels) else f"heldout_{idx:02d}"
         if eval_points_ego_list is not None and idx < len(eval_points_ego_list):
-            pts_raw = np.asarray(eval_points_ego_list[idx], dtype=np.float64)
-            if pts_raw.shape[-1] == 2:
-                pts_ego = np.column_stack([pts_raw, np.zeros(len(pts_raw), dtype=np.float64)])
-            else:
-                pts_ego = pts_raw
+            pts_ego = points_to_xyz(eval_points_ego_list[idx])
+            supplied_frames += 1
         else:
             pts_ego = make_wide_ground_eval_grid(
                 longitudinal_offset_m=gt_cal.extrinsics.longitudinal_offset_m,
                 hfov_deg=gt_cal.intrinsics.hfov_deg,
             )
 
+        pred_eval = pred_calib
         if align_longitudinal_origin:
-            from dataclasses import replace
-
-            pred_eval = CalibrationResult(
-                intrinsics=pred_calib.intrinsics,
+            pred_eval = replace(
+                pred_calib,
                 extrinsics=replace(
                     pred_calib.extrinsics,
                     longitudinal_offset_m=gt_cal.extrinsics.longitudinal_offset_m,
                 ),
             )
-        else:
-            pred_eval = pred_calib
+        uv_gt, _, val_gt = gt_cal.project_ego_to_image(pts_ego, min_depth_m=min_depth_m)
+        uv_gt *= (w / gt_cal.intrinsics.width, h / gt_cal.intrinsics.height)
+        uv_pr, _, val_pr = pred_eval.project_ego_to_image(pts_ego, min_depth_m=min_depth_m)
+        ref_valid = val_gt & _inside_image(uv_gt, w, h, margin=2)
+        frames.append((lbl, uv_gt, ref_valid, uv_pr, val_pr))
 
-        uv_gt, _, val_gt = gt_cal.project_ego_to_image(pts_ego, min_depth_m=1.2)
-        uv_pr, _, val_pr = pred_eval.project_ego_to_image(pts_ego, min_depth_m=1.2)
-
-        in_frame = (
-            val_gt
-            & val_pr
-            & (uv_gt[:, 0] >= 2.0)
-            & (uv_gt[:, 0] <= w - 3.0)
-            & (uv_gt[:, 1] >= 2.0)
-            & (uv_gt[:, 1] <= h - 3.0)
-        )
-        uv_gt_v = uv_gt[in_frame]
-        uv_pr_v = uv_pr[in_frame]
-        dists = np.linalg.norm(uv_pr_v - uv_gt_v, axis=-1)
-        rho = normalized_field_radius(uv_gt_v, w, h)
-
-        is_center = rho < center_radius_ratio
-        is_edge = ~is_center
-
-        c_err = dists[is_center]
-        e_err = dists[is_edge]
-        center_errs_all.append(c_err)
-        edge_errs_all.append(e_err)
-
-        c_m = _compute_region_metrics(c_err, w)
-        e_m = _compute_region_metrics(e_err, w)
-        o_m = _compute_region_metrics(dists, w)
-        per_frame_details.append(
-            {
-                "frame": lbl,
-                "center": asdict(c_m),
-                "edge": asdict(e_m),
-                "overall": asdict(o_m),
-            }
-        )
-
-    c_cat = np.concatenate(center_errs_all) if center_errs_all else np.zeros(0)
-    e_cat = np.concatenate(edge_errs_all) if edge_errs_all else np.zeros(0)
-    o_cat = np.concatenate([c_cat, e_cat])
-
-    center_summary = _compute_region_metrics(c_cat, w)
-    edge_summary = _compute_region_metrics(e_cat, w)
-    overall_summary = _compute_region_metrics(o_cat, w)
-    ratio = (
-        round(edge_summary.mean_px / max(center_summary.mean_px, 1e-6), 3)
-        if (edge_summary.mean_px is not None and center_summary.mean_px is not None and center_summary.mean_px > 1e-3)
-        else None
-    )
-
-    return HeldOutEvaluationReport(
-        mode="ground_truth_3d_2d",
-        num_heldout_frames=len(heldout_gt_calibs),
-        image_size=(w, h),
-        center_radius_ratio=center_radius_ratio,
-        center=center_summary,
-        edge=edge_summary,
-        overall=overall_summary,
-        edge_to_center_ratio=ratio,
-        per_frame=per_frame_details,
+    if supplied_frames == 0:
+        source = "synthetic_ground_grid"
+    elif supplied_frames == len(frames):
+        source = "reference_model_projection"
+    else:
+        source = "mixed_reference_model_projections"
+    return _summarize_reference_projections(
+        frames, w, h, center_radius_ratio, source, align_longitudinal_origin
     )
 
 
@@ -289,66 +354,36 @@ def evaluate_heldout_correspondences_json(
     2) Explicit 3D-2D correspondences `[{"frame": "...", "points_ego": [[X,Y,Z],...], "uv_gt": [[u,v],...]}]`
     """
     raw = json.loads(Path(gt_json_path).read_text(encoding="utf-8"))
-    w = pred_calib.intrinsics.width
-    h = pred_calib.intrinsics.height
-
     if isinstance(raw, dict) and "intrinsics" in raw and "extrinsics" in raw:
         gt_cal = CalibrationResult.from_dict(raw)
         return evaluate_heldout_with_gt(pred_calib, [gt_cal], center_radius_ratio=center_radius_ratio)
 
     items = raw["frames"] if isinstance(raw, dict) and "frames" in raw else raw
-    if isinstance(items, list) and items and "intrinsics" in items[0]:
+    if isinstance(items, list) and items and isinstance(items[0], dict) and "intrinsics" in items[0]:
         gt_cals = [CalibrationResult.from_dict(it) for it in items]
         lbls = [it.get("frame", f"heldout_{i:02d}") for i, it in enumerate(items)]
         return evaluate_heldout_with_gt(pred_calib, gt_cals, heldout_labels=lbls, center_radius_ratio=center_radius_ratio)
 
-    center_errs_all: List[np.ndarray] = []
-    edge_errs_all: List[np.ndarray] = []
-    per_frame_details: List[Dict[str, Any]] = []
-
-    for idx, item in enumerate(items):
-        lbl = item.get("frame", f"heldout_{idx:02d}")
-        pts_ego = np.asarray(item["points_ego"], dtype=np.float64)
-        if pts_ego.shape[-1] == 2:
-            pts_ego = np.column_stack([pts_ego, np.zeros(len(pts_ego), dtype=np.float64)])
-        uv_gt = np.asarray(item["uv_gt"], dtype=np.float64)
-        uv_pr, _, val_pr = pred_calib.project_ego_to_image(pts_ego, min_depth_m=0.5)
-        dists = np.linalg.norm(uv_pr[val_pr] - uv_gt[val_pr], axis=-1)
-        rho = normalized_field_radius(uv_gt[val_pr], w, h)
-        is_c = rho < center_radius_ratio
-        c_err, e_err = dists[is_c], dists[~is_c]
-        center_errs_all.append(c_err)
-        edge_errs_all.append(e_err)
-        per_frame_details.append(
-            {
-                "frame": lbl,
-                "center": asdict(_compute_region_metrics(c_err, w)),
-                "edge": asdict(_compute_region_metrics(e_err, w)),
-                "overall": asdict(_compute_region_metrics(dists, w)),
-            }
-        )
-
-    c_cat = np.concatenate(center_errs_all) if center_errs_all else np.zeros(0)
-    e_cat = np.concatenate(edge_errs_all) if edge_errs_all else np.zeros(0)
-    o_cat = np.concatenate([c_cat, e_cat])
-    c_s = _compute_region_metrics(c_cat, w)
-    e_s = _compute_region_metrics(e_cat, w)
-    o_s = _compute_region_metrics(o_cat, w)
-    ratio = (
-        round(e_s.mean_px / max(c_s.mean_px, 1e-6), 3)
-        if (e_s.mean_px is not None and c_s.mean_px is not None and c_s.mean_px > 1e-3)
-        else None
+    return evaluate_observed_correspondences(
+        pred_calib, parse_observed_frames(items, fallback_prefix="heldout"), center_radius_ratio
     )
-    return HeldOutEvaluationReport(
-        mode="ground_truth_3d_2d",
-        num_heldout_frames=len(items),
-        image_size=(w, h),
-        center_radius_ratio=center_radius_ratio,
-        center=c_s,
-        edge=e_s,
-        overall=o_s,
-        edge_to_center_ratio=ratio,
-        per_frame=per_frame_details,
+
+
+def evaluate_observed_correspondences(
+    pred_calib: CalibrationResult,
+    observations: Sequence[ObservedFrame],
+    center_radius_ratio: float = 0.50,
+) -> HeldOutEvaluationReport:
+    """Score a camera against supplied 3D–2D pairs in disjoint held-out frames."""
+    w, h = pred_calib.intrinsics.width, pred_calib.intrinsics.height
+    frames = []
+    for frame in observations:
+        uv_pr, _, val_pr = pred_calib.project_ego_to_image(frame.points_ego, min_depth_m=0.5)
+        ref_valid = np.isfinite(frame.points_ego).all(axis=1) & _inside_image(frame.pixels, w, h)
+        frames.append((frame.frame_id, frame.pixels, ref_valid, uv_pr, val_pr))
+
+    return _summarize_reference_projections(
+        frames, w, h, center_radius_ratio, "supplied_3d_2d_correspondences", False
     )
 
 
@@ -391,6 +426,7 @@ def evaluate_heldout_frames_self_supervised(
     center_errs_all: List[np.ndarray] = []
     edge_errs_all: List[np.ndarray] = []
     per_frame_details: List[Dict[str, Any]] = []
+    contour_totals = dict.fromkeys(("detected_contours", "scored_contours", "residual_rejected_contours"), 0)
 
     for idx, frame_bgr in enumerate(heldout_frames_bgr):
         lbl = heldout_labels[idx] if heldout_labels and idx < len(heldout_labels) else f"heldout_{idx:02d}"
@@ -420,6 +456,7 @@ def evaluate_heldout_frames_self_supervised(
         contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
         frame_uvs: List[np.ndarray] = []
         frame_res: List[np.ndarray] = []
+        residual_rejections = 0
 
         for cnt in contours:
             pts = cnt.reshape(-1, 2).astype(np.float64)
@@ -468,6 +505,7 @@ def evaluate_heldout_frames_self_supervised(
 
             res_px = _point_to_polyline_distances_px(pts_v, uv_reproj[val_rep])
             if float(np.median(res_px)) > 45.0:
+                residual_rejections += 1
                 continue  # Reject non-lane curb/vehicle clutter contours
             frame_uvs.append(pts_v)
             frame_res.append(res_px)
@@ -483,12 +521,20 @@ def evaluate_heldout_frames_self_supervised(
 
         center_errs_all.append(c_err)
         edge_errs_all.append(e_err)
+        counts = {
+            "detected_contours": len(contours),
+            "scored_contours": len(frame_res),
+            "residual_rejected_contours": residual_rejections,
+        }
+        for name, count in counts.items():
+            contour_totals[name] += count
         per_frame_details.append(
             {
                 "frame": lbl,
                 "center": asdict(_compute_region_metrics(c_err, w)),
                 "edge": asdict(_compute_region_metrics(e_err, w)),
                 "overall": asdict(_compute_region_metrics(res_cat, w)),
+                "coverage": counts,
             }
         )
 
@@ -515,4 +561,13 @@ def evaluate_heldout_frames_self_supervised(
         overall=o_sum,
         edge_to_center_ratio=ratio,
         per_frame=per_frame_details,
+        reference_type="self_supervised_road_contours",
+        coverage={
+            **contour_totals,
+            "residual_gate_rejection_rate": _ratio(
+                contour_totals["residual_rejected_contours"],
+                contour_totals["scored_contours"] + contour_totals["residual_rejected_contours"],
+            ),
+            "frames_without_scored_contours": sum(frame["overall"]["num_points"] == 0 for frame in per_frame_details),
+        },
     )

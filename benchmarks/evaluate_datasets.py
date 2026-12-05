@@ -1,8 +1,8 @@
-"""Quantitative Calibration Accuracy & Hardware Latency Benchmark across 4 Real-World AV Datasets.
+"""Single-image calibration and hardware latency benchmark across four driving datasets.
 
-Evaluates AutoCam-BEV zero-shot single-image calibration against surveyed Ground-Truth
-camera intrinsics (K, FoV) and extrinsics (height h_cam, Pitch, Roll, Yaw, BEV trajectory
-pixel reprojection error) on 12 real autonomous driving scenes across 4 camera rigs:
+Compares camera estimates against each dataset's available calibration references.
+Trajectory reprojection compares two camera models, using the same synthetic centerline
+or dataset-supplied BEV path for both. It does not score observed image correspondences.
   1. Cityscapes (4 German cities: Aachen, Cologne, Dusseldorf, Hamburg — 2048x1024, HFoV ~48.6 deg)
   2. nuScenes v1.0-mini (Singapore urban CAM_FRONT — 1600x900, HFoV ~64.6 deg)
   3. KITTI Vision Benchmark (4 Karlsruhe scenes: 000000, 000001, 000002, 000008 — 1242x375, HFoV ~81.5 deg)
@@ -14,13 +14,18 @@ operating presets and per-frame trajectory overlay throughput (FPS).
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import argparse
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+import hashlib
+from importlib.metadata import PackageNotFoundError, version
 import json
 import math
 import pickle
 import platform
+import random
 import subprocess
+from tempfile import NamedTemporaryFile
 import time
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
 from autocam_bev.camera_model import (
     CalibrationResult,
@@ -36,14 +41,23 @@ from autocam_bev.camera_model import (
     CameraIntrinsics,
 )
 from autocam_bev.calibrator import AutoCameraCalibrator, CalibratorConfig
+from autocam_bev.evaluation import evaluate_heldout_with_gt
+from autocam_bev.json_io import write_json
 from autocam_bev.overlay import render_trajectory_overlay
 from autocam_bev.trajectory import Trajectory2D, make_demo_alpamayo_trajectories
+
+if __package__:
+    from .lidar_reference import fit_lidar_road_plane
+else:
+    from lidar_reference import fit_lidar_road_plane
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 CACHE_DIR = ROOT_DIR / "third_party" / "benchmark_cache"
-OUT_JSON = ROOT_DIR / "benchmarks" / "benchmark_results.json"
-OUT_VIS = ROOT_DIR / "outputs" / "benchmark_gt_vs_pred.jpg"
+OUT_JSON = ROOT_DIR / "benchmarks" / "results" / "benchmark_results.json"
+REFERENCE_MANIFEST = Path(__file__).with_name("gt_manifest.json")
+MOGE_BENCHMARK_REVISION = "26b477f41595707c5db6770294c0d1721e8ed4ed"
+BENCHMARK_SEED = 0
 
 
 @dataclass
@@ -53,53 +67,81 @@ class GroundTruthSample:
     image_path: Path
     gt_calib: CalibrationResult
     eval_trajectory_xy: np.ndarray  # (N, 2) in ISO-8855 [X_fwd, Y_left]
+    trajectory_source: str = "synthetic_centerline"
 
 
 def _download(url: str, dest: Path) -> Path:
+    dest = dest.parent / hashlib.sha256(url.encode()).hexdigest()[:16] / dest.name
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not dest.exists():
-        urllib.request.urlretrieve(url, str(dest))
+        with NamedTemporaryFile(dir=dest.parent, prefix=f".{dest.name}-", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            urllib.request.urlretrieve(url, str(tmp_path))
+            tmp_path.replace(dest)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     return dest
 
 
-def _fit_lidar_ground_plane_cam(pts_cam: np.ndarray) -> Tuple[np.ndarray, float]:
-    """Fit RANSAC road plane n^T p + h = 0 (||n||=1, n_y < 0) to 3D LiDAR points in OpenCV cam coords."""
-    roi = (
-        np.all(np.isfinite(pts_cam), axis=-1)
-        & (pts_cam[:, 2] >= 5.0)
-        & (pts_cam[:, 2] <= 28.0)
-        & (np.abs(pts_cam[:, 0]) <= 3.8)
-        & (pts_cam[:, 1] >= 0.9)
-        & (pts_cam[:, 1] <= 2.4)
-    )
-    cand = pts_cam[roi]
-    rng = np.random.default_rng(0)
-    m = cand.shape[0]
-    tri = rng.integers(0, m, size=(400, 3))
-    v1 = cand[tri[:, 1]] - cand[tri[:, 0]]
-    v2 = cand[tri[:, 2]] - cand[tri[:, 0]]
-    nrm = np.cross(v1, v2)
-    norms = np.linalg.norm(nrm, axis=-1, keepdims=True)
-    ok = norms[:, 0] > 1e-5
-    nrm = nrm[ok] / norms[ok]
-    anc = cand[tri[ok, 0]]
-    nrm[nrm[:, 1] > 0] *= -1.0
-    keep = -nrm[:, 1] > 0.94  # Within ~20 deg of vertical
-    nrm = nrm[keep]
-    anc = anc[keep]
-    hs = -np.sum(nrm * anc, axis=-1)
-    res = np.abs(nrm @ cand.T + hs[:, None])
-    scores = np.sum(np.maximum(0.0, 1.0 - (res / 0.05) ** 2), axis=1)
-    best_k = int(np.argmax(scores))
-    inliers = res[best_k] < 0.06
-    pts_in = cand[inliers]
-    centroid = pts_in.mean(axis=0)
-    _, _, vt = np.linalg.svd(pts_in - centroid, full_matrices=False)
-    n_ref = vt[-1]
-    if n_ref[1] > 0:
-        n_ref = -n_ref
-    h_ref = -float(n_ref @ centroid)
-    return n_ref, h_ref
+def read_reference_manifest() -> Dict[str, Any]:
+    return json.loads(REFERENCE_MANIFEST.read_text(encoding="utf-8"))
+
+
+def seed_benchmark() -> None:
+    """Reset model sampling before each accuracy run to control repeated and paired comparisons."""
+    random.seed(BENCHMARK_SEED)
+    np.random.seed(BENCHMARK_SEED)
+    torch.manual_seed(BENCHMARK_SEED)
+    cv2.setRNGSeed(BENCHMARK_SEED)
+
+
+def benchmark_runtime(config: CalibratorConfig) -> Dict[str, Any]:
+    checkouts = {}
+    for name in ("AutoCam-BEV", "GeoCalib", "AnyCalib", "MoGe"):
+        directory = ROOT_DIR if name == "AutoCam-BEV" else ROOT_DIR / "third_party" / name
+        if not (directory / ".git").exists():
+            continue
+        sha = subprocess.check_output(["git", "-C", str(directory), "rev-parse", "HEAD"], text=True).strip()
+        changes = subprocess.check_output(
+            ["git", "--no-optional-locks", "-C", str(directory), "status", "--porcelain"], text=True
+        )
+        checkouts[name] = {"commit": sha, "has_local_changes": bool(changes.strip())}
+
+    packages = {}
+    for name in ("torch", "torchvision", "numpy", "scipy", "opencv-python-headless", "huggingface-hub",
+                 "geocalib", "anycalib", "moge", "utils3d-moge"):
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = None
+
+    hub = Path(torch.hub.get_dir())
+    checkpoints = {f"GeoCalib/{path.name}": path for path in (hub / "geocalib").glob("*.tar")}
+    checkpoints.update({f"AnyCalib/{path.name}": path for path in (hub / "anycalib").glob("*.pt")})
+    moge_path = try_to_load_from_cache(config.moge_repo_id, "model.pt", revision=config.moge_revision)
+    if isinstance(moge_path, str):
+        checkpoints["MoGe/model.pt"] = Path(moge_path)
+    hashes = {}
+    for name, path in checkpoints.items():
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        hashes[name] = digest.hexdigest()
+    return {
+        "seed": BENCHMARK_SEED,
+        "config": asdict(config),
+        "torch_threads": torch.get_num_threads(),
+        "opencv_threads": cv2.getNumThreads(),
+        "checkouts": checkouts,
+        "packages": packages,
+        "cached_checkpoint_sha256": hashes,
+    }
+
+
+def write_benchmark_report(path: Path, report: Dict[str, Any]) -> None:
+    write_json(path, report)
 
 
 def _default_eval_traj(lon_offset_m: float) -> np.ndarray:
@@ -110,7 +152,7 @@ def _default_eval_traj(lon_offset_m: float) -> np.ndarray:
 
 
 def load_cityscapes_samples() -> List[GroundTruthSample]:
-    base = "https://raw.githubusercontent.com/sakaridis/fog_simulation-SFSU_synthetic/master/data/demos"
+    base = read_reference_manifest()["datasets"]["Cityscapes"]["source"]
     stems = [
         "aachen_000001_000019",
         "cologne_000088_000019",
@@ -153,7 +195,7 @@ def load_cityscapes_samples() -> List[GroundTruthSample]:
 
 
 def load_nuscenes_samples() -> List[GroundTruthSample]:
-    base = "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/main/demo/data/nuscenes"
+    base = read_reference_manifest()["datasets"]["nuScenes"]["source"]
     img_name = "n015-2018-07-24-11-22-45+0800__CAM_FRONT__1532402927612460.jpg"
     img_p = _download(
         f"{base}/{img_name.replace('+', '%2B')}",
@@ -222,32 +264,13 @@ def _parse_kitti_calib(text: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def load_kitti_samples() -> List[GroundTruthSample]:
+    source_info = read_reference_manifest()["datasets"]["KITTI"]
+    text_base = source_info["source"]
+    demo_base = source_info["heldout_source"]
     sources = [
-        (
-            "000000",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/image_2/000000.png",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/calib/000000.txt",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/velodyne/000000.bin",
-        ),
-        (
-            "000001",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/image_2/000001.png",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/calib/000001.txt",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/velodyne/000001.bin",
-        ),
-        (
-            "000002",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/image_2/000002.png",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/calib/000002.txt",
-            "https://raw.githubusercontent.com/kuixu/kitti_object_vis/master/data/object/training/velodyne/000002.bin",
-        ),
-        (
-            "000008",
-            "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/main/demo/data/kitti/000008.png",
-            "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/main/demo/data/kitti/000008.pkl",
-            "https://raw.githubusercontent.com/open-mmlab/mmdetection3d/main/demo/data/kitti/000008.bin",
-        ),
-    ]
+        (sid, f"{text_base}/image_2/{sid}.png", f"{text_base}/calib/{sid}.txt", f"{text_base}/velodyne/{sid}.bin")
+        for sid in ("000000", "000001", "000002")
+    ] + [("000008", f"{demo_base}/000008.png", f"{demo_base}/000008.pkl", f"{demo_base}/000008.bin")]
     out: List[GroundTruthSample] = []
     for sid, u_img, u_cal, u_vel in sources:
         img_p = _download(u_img, CACHE_DIR / "kitti" / f"{sid}.png")
@@ -256,6 +279,8 @@ def load_kitti_samples() -> List[GroundTruthSample]:
         vel_p = _download(u_vel, CACHE_DIR / "kitti" / f"{sid}.bin")
 
         bgr = cv2.imread(str(img_p))
+        if bgr is None:
+            raise ValueError(f"Could not decode KITTI image {img_p}.")
         h, w = bgr.shape[:2]
         velo = np.fromfile(str(vel_p), dtype=np.float32).reshape(-1, 4)[:, :3].astype(np.float64)
         velo_h = np.hstack([velo, np.ones((velo.shape[0], 1))])
@@ -276,7 +301,8 @@ def load_kitti_samples() -> List[GroundTruthSample]:
             pts_cam2 = pts_cam0 + t_rect2[None, :]
             rot_velo_to_cam = R0[:3, :3] @ Tr[:3, :3]
 
-        up_cam2, h_gt = _fit_lidar_ground_plane_cam(pts_cam2)
+        plane = fit_lidar_road_plane(pts_cam2)
+        up_cam2, h_gt = plane.normal_cam, plane.height_m
         intr = CameraIntrinsics(
             width=w,
             height=h,
@@ -289,8 +315,8 @@ def load_kitti_samples() -> List[GroundTruthSample]:
             up_in_cam=up_cam2,
             height_m=h_gt,
             yaw_left_deg=0.0,
-            lateral_offset_m=0.06,  # Left color camera P2 is 6cm left of reference cam0
-            longitudinal_offset_m=1.50,
+            lateral_offset_m=source_info["offset_priors_m"]["lateral"],
+            longitudinal_offset_m=source_info["offset_priors_m"]["longitudinal"],
         )
         # Forward vehicle direction (+X_velo) in rectified cam2 frame
         fwd_cam = rot_velo_to_cam @ np.array([1.0, 0.0, 0.0])
@@ -312,8 +338,10 @@ def load_kitti_samples() -> List[GroundTruthSample]:
 
 
 def load_kitscenes_samples() -> List[GroundTruthSample]:
-    meta_p = Path(hf_hub_download("Voxel51/KITScenes-LongTail", "metadata.json", repo_type="dataset"))
-    samps_p = Path(hf_hub_download("Voxel51/KITScenes-LongTail", "samples.json", repo_type="dataset"))
+    source = read_reference_manifest()["datasets"]["KITScenes"]
+    repo_id, revision = source["source"], source["revision"]
+    meta_p = Path(hf_hub_download(repo_id, "metadata.json", repo_type="dataset", revision=revision))
+    samps_p = Path(hf_hub_download(repo_id, "samples.json", repo_type="dataset", revision=revision))
     meta = json.loads(meta_p.read_text())
     samps = json.loads(samps_p.read_text())["samples"]
 
@@ -335,7 +363,7 @@ def load_kitscenes_samples() -> List[GroundTruthSample]:
     )
     # In KITScenes, ego origin has ground at z = -1.6m; shift origin vertically by -1.6m onto ground Z=0!
     t_cam_in_lidar = -R.T @ t
-    h_gt = float(1.60 + t_cam_in_lidar[2])
+    h_gt = float(source["assumed_lidar_height_m"] + t_cam_in_lidar[2])
     up_cam = R[:, 2]
     extr = CameraExtrinsics.from_up_and_yaw(
         up_in_cam=up_cam,
@@ -348,25 +376,31 @@ def load_kitscenes_samples() -> List[GroundTruthSample]:
     uv_vp, _ = intr.cam_to_pixel(R[:, 0])
     extr.yaw_left_deg = calib_tmp.yaw_from_vanishing_point_uv((float(uv_vp[0]), float(uv_vp[1])))
 
-    front_train = [
-        s for s in samps
-        if s.get("camera") == "front" and len(s.get("trajectory_bev", {}).get("expert_like", [])) > 0
-    ]
+    scene_ids = ("0000400", "0000401", "0000402")
+    front_samples = {
+        str(s["scenario_id"]).zfill(7): s
+        for s in samps
+        if s.get("camera") == "front" and s.get("trajectory_bev", {}).get("expert_like")
+    }
     out: List[GroundTruthSample] = []
-    for s in front_train:
+    for scene_id in scene_ids:
+        if scene_id not in front_samples:
+            raise ValueError(f"KITScenes is missing front-camera trajectory for scene {scene_id}.")
+        s = front_samples[scene_id]
         mp4_rel = s["filepath"]
-        mp4_local = Path(hf_hub_download("Voxel51/KITScenes-LongTail", mp4_rel, repo_type="dataset"))
         now_frame = int(s.get("now_frame", 21))
-        img_out = CACHE_DIR / "kitscenes" / f"scenario_{s['scenario_id']}_f{now_frame}.png"
+        img_out = CACHE_DIR / "kitscenes" / revision / f"scenario_{scene_id}_f{now_frame}.png"
         img_out.parent.mkdir(parents=True, exist_ok=True)
         if not img_out.exists():
+            mp4_local = Path(hf_hub_download(repo_id, mp4_rel, repo_type="dataset", revision=revision))
             cap = cv2.VideoCapture(str(mp4_local))
             cap.set(cv2.CAP_PROP_POS_FRAMES, max(now_frame - 1, 0))
             ok, frame = cap.read()
             cap.release()
             if not ok or frame is None:
-                continue
-            cv2.imwrite(str(img_out), frame)
+                raise ValueError(f"Could not read KITScenes scene {scene_id}, frame {now_frame}.")
+            if not cv2.imwrite(str(img_out), frame):
+                raise OSError(f"Could not write KITScenes frame to {img_out}.")
 
         traj_xy = np.asarray(s["trajectory_bev"]["expert_like"], dtype=np.float64)
         # Keep waypoints in reliable visible range X >= 3.0m
@@ -374,53 +408,76 @@ def load_kitscenes_samples() -> List[GroundTruthSample]:
         out.append(
             GroundTruthSample(
                 dataset="KITScenes",
-                scene_id=f"scene_{s['scenario_id']}",
+                scene_id=f"scene_{scene_id}",
                 image_path=img_out,
                 gt_calib=CalibrationResult(
                     intrinsics=intr,
                     extrinsics=CameraExtrinsics(**asdict(extr)),
                 ),
                 eval_trajectory_xy=traj_xy,
+                trajectory_source="dataset_expert_like_bev_trajectory",
             )
         )
     return out
+
+
+def compute_trajectory_metrics(
+    gt_calib: CalibrationResult,
+    pred_calib: CalibrationResult,
+    traj_xy: np.ndarray,
+    *,
+    align_longitudinal_origin: bool = False,
+) -> Dict[str, Any]:
+    """Compare two projections of the same flat-ground waypoints and report inverse BEV error."""
+    report = evaluate_heldout_with_gt(
+        pred_calib,
+        [gt_calib],
+        eval_points_ego_list=[traj_xy],
+        align_longitudinal_origin=align_longitudinal_origin,
+        min_depth_m=2.0,
+    )
+    eval_pred = pred_calib
+    if align_longitudinal_origin:
+        eval_pred = replace(
+            pred_calib,
+            extrinsics=replace(pred_calib.extrinsics, longitudinal_offset_m=gt_calib.extrinsics.longitudinal_offset_m),
+        )
+    uv_gt, _, val_gt = gt_calib.project_bev_xy_to_image(traj_xy, z_ego=0.0, min_depth_m=2.0)
+    w, h = report.image_size
+    uv_gt *= (w / gt_calib.intrinsics.width, h / gt_calib.intrinsics.height)
+    reference = (
+        val_gt & (uv_gt[:, 0] >= 2) & (uv_gt[:, 0] < w - 2)
+        & (uv_gt[:, 1] >= 2) & (uv_gt[:, 1] < h - 2)
+    )
+    backprojected, valid = eval_pred.unproject_image_to_ground(uv_gt[reference])
+    valid &= np.isfinite(backprojected).all(axis=1)
+    dists = np.linalg.norm(backprojected[valid, :2] - traj_xy[reference][valid], axis=-1)
+    payload = report.to_dict()
+    payload["bev_backprojection"] = {
+        "reference_points": int(np.count_nonzero(reference)),
+        "valid_points": len(dists),
+        "mean_m": round(float(np.mean(dists)), 3) if len(dists) else None,
+        "p95_m": round(float(np.percentile(dists, 95)), 3) if len(dists) else None,
+        "max_m": round(float(np.max(dists)), 3) if len(dists) else None,
+    }
+    return payload
 
 
 def compute_traj_reproj_error(
     gt_calib: CalibrationResult,
     pred_calib: CalibrationResult,
     traj_xy: np.ndarray,
+    *,
+    align_longitudinal_origin: bool = False,
 ) -> Tuple[float, float]:
-    """Compute mean pixel error and % image-width error when projecting 2D BEV trajectory."""
-    # Match trajectory reference longitudinal origin (since t_x is vehicle-reference convention, not visual)
-    eval_pred = CalibrationResult(
-        intrinsics=pred_calib.intrinsics,
-        extrinsics=CameraExtrinsics(
-            height_m=pred_calib.extrinsics.height_m,
-            lateral_offset_m=pred_calib.extrinsics.lateral_offset_m,
-            longitudinal_offset_m=gt_calib.extrinsics.longitudinal_offset_m,
-            pitch_down_deg=pred_calib.extrinsics.pitch_down_deg,
-            roll_deg=pred_calib.extrinsics.roll_deg,
-            yaw_left_deg=pred_calib.extrinsics.yaw_left_deg,
-        ),
-    )
-    uv_gt, _, val_gt = gt_calib.project_bev_xy_to_image(traj_xy, z_ego=0.0, min_depth_m=2.0)
-    uv_pr, _, val_pr = eval_pred.project_bev_xy_to_image(traj_xy, z_ego=0.0, min_depth_m=2.0)
-    w, h = gt_calib.intrinsics.width, gt_calib.intrinsics.height
-    in_frame = (
-        val_gt
-        & val_pr
-        & (uv_gt[:, 0] >= 0)
-        & (uv_gt[:, 0] < w)
-        & (uv_gt[:, 1] >= 0)
-        & (uv_gt[:, 1] < h)
-    )
-    if np.count_nonzero(in_frame) == 0:
-        return float("nan"), float("nan")
-    dists = np.linalg.norm(uv_gt[in_frame] - uv_pr[in_frame], axis=-1)
-    mean_px = float(np.mean(dists))
-    pct_w = mean_px / w * 100.0
-    return mean_px, pct_w
+    """Return mean pixel and percentage-of-width errors for existing benchmark callers."""
+    overall = compute_trajectory_metrics(
+        gt_calib, pred_calib, traj_xy, align_longitudinal_origin=align_longitudinal_origin
+    )["overall"]
+    mean_px = overall["mean_px"]
+    if mean_px is None:
+        return math.nan, math.nan
+    return mean_px, overall["mean_pct_width"]
 
 
 def get_hardware_specs() -> Dict[str, Any]:
@@ -463,7 +520,10 @@ def profile_latency() -> Dict[str, Any]:
     results: Dict[str, Any] = {}
     for label, inf_w, n_tok, use_ac in presets:
         cal = AutoCameraCalibrator(
-            CalibratorConfig(moge_infer_width=inf_w, moge_num_tokens=n_tok, use_anycalib=use_ac)
+            CalibratorConfig(
+                moge_infer_width=inf_w, moge_num_tokens=n_tok, use_anycalib=use_ac,
+                moge_revision=MOGE_BENCHMARK_REVISION,
+            )
         )
         # Warmup run (loads weights & JIT caches)
         art = cal.calibrate(sample_img, return_artifacts=True)
@@ -495,7 +555,7 @@ def profile_latency() -> Dict[str, Any]:
         gc.collect()
 
     # Profile Stage 4 per-frame projection & overlay rendering speed (post-calibration steady state!)
-    cal_default = AutoCameraCalibrator(CalibratorConfig())
+    cal_default = AutoCameraCalibrator(CalibratorConfig(moge_revision=MOGE_BENCHMARK_REVISION))
     art = cal_default.calibrate(sample_img, return_artifacts=True)
     trajs = make_demo_alpamayo_trajectories("straight")
     xy_64 = trajs[0].xy
@@ -527,38 +587,28 @@ def profile_latency() -> Dict[str, Any]:
 
 
 def render_gt_vs_pred_panel(
-    samples_and_preds: List[Tuple[GroundTruthSample, CalibrationResult]]
+    samples_and_preds: List[Tuple[GroundTruthSample, CalibrationResult, Dict[str, Any]]],
+    out_path: Path,
 ) -> None:
     """Render a 2x2 visual comparison of Ground-Truth Trajectory (Gold Dashed) vs AutoCam-BEV (Green Carpet)
     across 1 representative scene from each of the 4 datasets!
     """
-    picked: Dict[str, Tuple[GroundTruthSample, CalibrationResult]] = {}
-    for s, p in samples_and_preds:
+    picked = {}
+    for s, p, metrics in samples_and_preds:
         if s.dataset not in picked:
-            picked[s.dataset] = (s, p)
+            picked[s.dataset] = (s, p, metrics)
 
     tiles = []
     target_w, target_h = 640, 360
     for ds_name in ["Cityscapes", "nuScenes", "KITTI", "KITScenes"]:
         if ds_name not in picked:
             continue
-        s, pred = picked[ds_name]
+        s, pred, metrics = picked[ds_name]
         bgr = cv2.imread(str(s.image_path))
-        eval_pred = CalibrationResult(
-            intrinsics=pred.intrinsics,
-            extrinsics=CameraExtrinsics(
-                height_m=pred.extrinsics.height_m,
-                lateral_offset_m=pred.extrinsics.lateral_offset_m,
-                longitudinal_offset_m=s.gt_calib.extrinsics.longitudinal_offset_m,
-                pitch_down_deg=pred.extrinsics.pitch_down_deg,
-                roll_deg=pred.extrinsics.roll_deg,
-                yaw_left_deg=pred.extrinsics.yaw_left_deg,
-            ),
-        )
         traj = Trajectory2D(xy=s.eval_trajectory_xy, label="Ego BEV")
         vis = render_trajectory_overlay(
             bgr,
-            eval_pred,
+            pred,
             [traj],
             draw_ground_grid=False,
             draw_horizon_and_vp=True,
@@ -573,14 +623,15 @@ def render_gt_vs_pred_panel(
                 cv2.line(vis, tuple(uv_valid[i]), tuple(uv_valid[i + 1]), (0, 215, 255), thick, cv2.LINE_AA)
 
         tile = cv2.resize(vis, (target_w, target_h), interpolation=cv2.INTER_AREA)
-        err_px, err_pct = compute_traj_reproj_error(s.gt_calib, pred, s.eval_trajectory_xy)
+        err_px = metrics["overall"]["mean_px"]
+        reprojection = f"{err_px:.1f}px" if err_px is not None else "N/A"
         hdr = (
             f"{ds_name} ({s.scene_id}) | HFoV GT {s.gt_calib.intrinsics.hfov_deg:.1f} vs Pred {pred.intrinsics.hfov_deg:.1f} deg"
         )
         sub = (
             f"h_cam GT {s.gt_calib.extrinsics.height_m:.2f}m vs Pred {pred.extrinsics.height_m:.2f}m | "
             f"Pitch Err {abs(pred.extrinsics.pitch_down_deg - s.gt_calib.extrinsics.pitch_down_deg):.2f} deg | "
-            f"BEV Reproj Err {err_px:.1f}px ({err_pct:.2f}%W)"
+            f"BEV Reproj Err {reprojection}"
         )
         cv2.rectangle(tile, (8, 8), (632, 58), (16, 20, 26), -1)
         cv2.rectangle(tile, (8, 8), (632, 58), (70, 200, 165), 1)
@@ -588,7 +639,7 @@ def render_gt_vs_pred_panel(
         cv2.putText(tile, sub, (16, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.39, (120, 240, 200), 1, cv2.LINE_AA)
         cv2.putText(
             tile,
-            "Green Carpet = Zero-Shot AutoCam-BEV  |  Gold Dashed = Ground-Truth Calibration",
+            "Green Carpet = AutoCam-BEV  |  Gold Dashed = Reference Projection",
             (14, target_h - 12),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.38,
@@ -600,157 +651,232 @@ def render_gt_vs_pred_panel(
 
     if len(tiles) == 4:
         grid = np.vstack([np.hstack(tiles[:2]), np.hstack(tiles[2:])])
-        OUT_VIS.parent.mkdir(parents=True, exist_ok=True)
-        cv2.imwrite(str(OUT_VIS), grid, [cv2.IMWRITE_JPEG_QUALITY, 93])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(out_path), grid, [cv2.IMWRITE_JPEG_QUALITY, 93]):
+            raise OSError(f"Could not write benchmark comparison to {out_path}.")
 
 
-def main() -> None:
-    print("Loading 4 real-world calibrated autonomous driving datasets...")
-    samples: List[GroundTruthSample] = []
-    samples.extend(load_cityscapes_samples())
-    samples.extend(load_nuscenes_samples())
-    samples.extend(load_kitti_samples())
-    samples.extend(load_kitscenes_samples())
-    print(f"Loaded {len(samples)} calibrated scenes across 4 datasets.")
+def _summarize_scenes(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    evaluated = [row for row in rows if row["status"] == "evaluated"]
+    projections = [row["prediction"]["coverage"] for row in evaluated]
+    reference_points = sum(coverage["reference_points"] for coverage in projections)
+    valid_projections = sum(coverage["valid_projections"] for coverage in projections)
+    projection_failures = sum(coverage["failed_frames"] for coverage in projections)
+    no_reference = sum(coverage["frames_without_reference"] for coverage in projections)
+    failures = len(rows) - len(evaluated)
+    errors = [
+        row["prediction"]["overall"]["mean_px"]
+        for row in evaluated
+        if row["prediction"]["overall"]["mean_px"] is not None
+    ]
+    parameter_metrics = (
+        "hfov_abs_error_deg", "focal_relative_error", "height_abs_error_m",
+        "pitch_abs_error_deg", "roll_abs_error_deg", "yaw_abs_error_deg",
+    )
+    ablation_deltas = []
+    for row in evaluated:
+        dual = row.get("geocalib_plus_moge", {})
+        tri_error = row["prediction"]["overall"]["mean_px"]
+        if dual.get("status") == "evaluated" and row["anycalib_used"] and tri_error is not None:
+            dual_error = dual["metrics"]["overall"]["mean_px"]
+            if dual_error is not None:
+                ablation_deltas.append(tri_error - dual_error)
+    return {
+        "num_scenes": len(rows),
+        "inference_failures": failures,
+        "frames_without_reference": no_reference,
+        "projection_failures": projection_failures,
+        "failure_rate": (failures + projection_failures) / (len(rows) - no_reference)
+        if len(rows) > no_reference else None,
+        "reference_points_after_inference": reference_points,
+        "valid_projections": valid_projections,
+        "valid_projection_rate": valid_projections / reference_points if reference_points else None,
+        "mean_scene_reprojection_px": round(float(np.mean(errors)), 3) if errors else None,
+        "scenes_with_reprojection_error": len(errors),
+        "mean_parameter_errors": {
+            name: round(float(np.mean([row["calibration"][name] for row in evaluated])), 3) if evaluated else None
+            for name in parameter_metrics
+        },
+        "anycalib_ablation_pairs": len(ablation_deltas),
+        "mean_full_minus_dual_px": round(float(np.mean(ablation_deltas)), 3) if ablation_deltas else None,
+    }
 
-    calibrator = AutoCameraCalibrator(CalibratorConfig())
-    per_scene: List[Dict[str, Any]] = []
-    vis_pairs: List[Tuple[GroundTruthSample, CalibrationResult]] = []
 
+def _evaluate_scene(
+    sample: GroundTruthSample, pred: CalibrationResult, config: CalibratorConfig
+) -> Dict[str, Any]:
+    gt = sample.gt_calib
+    gt_i, gt_e = gt.intrinsics, gt.extrinsics
+    pr_i, pr_e = pred.intrinsics, pred.extrinsics
+    diag = pred.diagnostics
+    baseline = None
+    if diag.geocalib_hfov_deg is not None:
+        baseline = CalibrationResult(
+            intrinsics=CameraIntrinsics.from_fov(
+                width=pr_i.width, height=pr_i.height, hfov_deg=diag.geocalib_hfov_deg
+            ),
+            extrinsics=CameraExtrinsics(
+                height_m=1.50,
+                longitudinal_offset_m=config.longitudinal_offset_m,
+                pitch_down_deg=diag.geocalib_pitch_down_deg or 0.0,
+                roll_deg=diag.geocalib_roll_deg or 0.0,
+            ),
+        )
+    return {
+        "dataset": sample.dataset,
+        "scene_id": sample.scene_id,
+        "status": "evaluated",
+        "trajectory_source": sample.trajectory_source,
+        "anycalib_used": diag.anycalib_hfov_deg is not None,
+        "foundation_hfov_deg": {
+            "geocalib": diag.geocalib_hfov_deg,
+            "moge": diag.moge_hfov_deg,
+            "anycalib": diag.anycalib_hfov_deg,
+        },
+        "predicted_parameter_sources": diag.parameter_sources,
+        "calibration": {
+            "reference_hfov_deg": gt_i.hfov_deg,
+            "predicted_hfov_deg": pr_i.hfov_deg,
+            "hfov_abs_error_deg": abs(pr_i.hfov_deg - gt_i.hfov_deg),
+            "focal_relative_error": abs(pr_i.fx - gt_i.fx) / gt_i.fx,
+            "height_abs_error_m": abs(pr_e.height_m - gt_e.height_m),
+            "pitch_abs_error_deg": abs(pr_e.pitch_down_deg - gt_e.pitch_down_deg),
+            "roll_abs_error_deg": abs(pr_e.roll_deg - gt_e.roll_deg),
+            "yaw_abs_error_deg": abs(pr_e.yaw_left_deg - gt_e.yaw_left_deg),
+            "reference_intrinsics": asdict(gt_i),
+            "predicted_intrinsics": asdict(pr_i),
+            "reference_extrinsics": asdict(gt_e),
+            "predicted_extrinsics": asdict(pr_e),
+        },
+        "prediction": compute_trajectory_metrics(gt, pred, sample.eval_trajectory_xy),
+        "prediction_given_reference_longitudinal_origin": compute_trajectory_metrics(
+            gt, pred, sample.eval_trajectory_xy, align_longitudinal_origin=True
+        ),
+        "geocalib_with_fixed_priors": (
+            {"status": "evaluated", "metrics": compute_trajectory_metrics(gt, baseline, sample.eval_trajectory_xy)}
+            if baseline is not None else {"status": "unavailable"}
+        ),
+        "timing_ms": diag.timing_ms,
+    }
+
+
+def main() -> int:
     import gc
 
-    for idx, s in enumerate(samples, 1):
-        bgr = cv2.imread(str(s.image_path))
-        # Note: Cityscapes frames have a prominent shiny ego hood ornament in the bottom 20%;
-        # AutoCameraCalibrator runs completely zero-shot with identical default config on all datasets!
-        pred = calibrator.calibrate(bgr, camera_model="pinhole", return_artifacts=False)
-        vis_pairs.append((s, pred))
+    loaders = {
+        "cityscapes": load_cityscapes_samples,
+        "nuscenes": load_nuscenes_samples,
+        "kitti": load_kitti_samples,
+        "kitscenes": load_kitscenes_samples,
+    }
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", choices=loaders, action="append", help="Repeat to select multiple datasets.")
+    parser.add_argument("--output", type=Path, default=OUT_JSON, help="Destination for the version 2 report.")
+    parser.add_argument("--visualization", type=Path, help="Write a comparison panel when all four datasets succeed.")
+    parser.add_argument(
+        "--ablate-anycalib", action="store_true",
+        help="Repeat the same calibration with AnyCalib disabled for a paired comparison.",
+    )
+    latency_group = parser.add_mutually_exclusive_group()
+    latency_group.add_argument("--skip-latency", action="store_true")
+    latency_group.add_argument("--reuse-latency", action="store_true", help="Reuse the profile in --output.")
+    args = parser.parse_args()
+
+    selected = dict.fromkeys(args.dataset or loaders)
+    samples = [sample for name in selected for sample in loaders[name]()]
+    if not samples:
+        raise ValueError("No benchmark samples were loaded.")
+
+    config = CalibratorConfig(moge_revision=MOGE_BENCHMARK_REVISION)
+    dual_config = replace(config, use_anycalib=False) if args.ablate_anycalib else None
+    calibrator = AutoCameraCalibrator(config)
+    per_scene = []
+    vis_pairs = []
+
+    for sample in samples:
+        print(f"[{sample.dataset}] {sample.scene_id}", flush=True)
+        try:
+            bgr = cv2.imread(str(sample.image_path))
+            if bgr is None:
+                raise ValueError(f"Could not decode image {sample.image_path.name}.")
+            seed_benchmark()
+            pred = calibrator.calibrate(bgr, camera_model="pinhole", return_artifacts=False)
+        except (ValueError, RuntimeError, cv2.error) as exc:
+            per_scene.append({
+                "dataset": sample.dataset,
+                "scene_id": sample.scene_id,
+                "status": "inference_failed",
+                "error": f"{type(exc).__name__}: {exc}",
+            })
+            continue
+
+        row = _evaluate_scene(sample, pred, config)
+        per_scene.append(row)
+        if args.visualization is not None:
+            vis_pairs.append((sample, pred, row["prediction"]))
         gc.collect()
 
-        # Construct GeoCalib-Only + Fixed Prior (h=1.50m, yaw=0, lat=0) baseline from Stage 1 diagnostics
-        gc_hfov = pred.diagnostics.geocalib_hfov_deg or pred.intrinsics.hfov_deg
-        base_intr = CameraIntrinsics.from_fov(
-            width=s.gt_calib.intrinsics.width,
-            height=s.gt_calib.intrinsics.height,
-            hfov_deg=gc_hfov,
-        )
-        base_extr = CameraExtrinsics(
-            height_m=1.50,
-            lateral_offset_m=0.0,
-            longitudinal_offset_m=s.gt_calib.extrinsics.longitudinal_offset_m,
-            pitch_down_deg=pred.diagnostics.geocalib_pitch_down_deg or 0.0,
-            roll_deg=pred.diagnostics.geocalib_roll_deg or 0.0,
-            yaw_left_deg=0.0,
-        )
-        base_calib = CalibrationResult(intrinsics=base_intr, extrinsics=base_extr)
-
-        gt_i, gt_e = s.gt_calib.intrinsics, s.gt_calib.extrinsics
-        pr_i, pr_e = pred.intrinsics, pred.extrinsics
-
-        reproj_px, reproj_pct_w = compute_traj_reproj_error(s.gt_calib, pred, s.eval_trajectory_xy)
-        base_px, base_pct_w = compute_traj_reproj_error(s.gt_calib, base_calib, s.eval_trajectory_xy)
-
-        rec = {
-            "dataset": s.dataset,
-            "scene_id": s.scene_id,
-            "resolution": f"{gt_i.width}x{gt_i.height}",
-            "gt_hfov_deg": round(gt_i.hfov_deg, 2),
-            "pred_hfov_deg": round(pr_i.hfov_deg, 2),
-            "hfov_abs_err_deg": round(abs(pr_i.hfov_deg - gt_i.hfov_deg), 2),
-            "focal_rel_err_pct": round(abs(pr_i.fx - gt_i.fx) / gt_i.fx * 100.0, 2),
-            "gt_height_m": round(gt_e.height_m, 3),
-            "pred_height_m": round(pr_e.height_m, 3),
-            "height_abs_err_m": round(abs(pr_e.height_m - gt_e.height_m), 3),
-            "height_rel_err_pct": round(abs(pr_e.height_m - gt_e.height_m) / gt_e.height_m * 100.0, 2),
-            "gt_pitch_deg": round(gt_e.pitch_down_deg, 2),
-            "pred_pitch_deg": round(pr_e.pitch_down_deg, 2),
-            "pitch_abs_err_deg": round(abs(pr_e.pitch_down_deg - gt_e.pitch_down_deg), 2),
-            "gt_roll_deg": round(gt_e.roll_deg, 2),
-            "pred_roll_deg": round(pr_e.roll_deg, 2),
-            "roll_abs_err_deg": round(abs(pr_e.roll_deg - gt_e.roll_deg), 2),
-            "gt_yaw_deg": round(gt_e.yaw_left_deg, 2),
-            "pred_yaw_deg": round(pr_e.yaw_left_deg, 2),
-            "yaw_abs_err_deg": round(abs(pr_e.yaw_left_deg - gt_e.yaw_left_deg), 2),
-            "bev_traj_reproj_err_px": round(reproj_px, 2),
-            "bev_traj_reproj_err_pct_w": round(reproj_pct_w, 2),
-            "baseline_geocalib_only_reproj_px": round(base_px, 2),
-            "baseline_geocalib_only_reproj_pct_w": round(base_pct_w, 2),
-            "timing_ms": pred.diagnostics.timing_ms,
-        }
-        per_scene.append(rec)
-        print(
-            f"[{idx:02d}/{len(samples)}] {s.dataset:10s} {s.scene_id:15s} | "
-            f"HFoV: {gt_i.hfov_deg:5.1f} -> {pr_i.hfov_deg:5.1f} (err {rec['hfov_abs_err_deg']:4.2f} deg) | "
-            f"h_cam: {gt_e.height_m:4.2f} -> {pr_e.height_m:4.2f}m (err {rec['height_abs_err_m']:4.3f}m) | "
-            f"Pitch err: {rec['pitch_abs_err_deg']:4.2f} deg | "
-            f"Reproj: {reproj_px:5.1f}px ({reproj_pct_w:4.2f}%W)"
-        )
-
-    def _agg(rows: List[Dict[str, Any]]) -> Dict[str, float]:
-        metric_keys = [
-            "hfov_abs_err_deg",
-            "focal_rel_err_pct",
-            "height_abs_err_m",
-            "height_rel_err_pct",
-            "pitch_abs_err_deg",
-            "roll_abs_err_deg",
-            "yaw_abs_err_deg",
-            "bev_traj_reproj_err_px",
-            "bev_traj_reproj_err_pct_w",
-            "baseline_geocalib_only_reproj_px",
-            "baseline_geocalib_only_reproj_pct_w",
-        ]
-        return {
-            "num_scenes": len(rows),
-            **{k: round(float(np.nanmean([r[k] for r in rows])), 2) for k in metric_keys},
-        }
-
-    by_dataset = {}
-    for ds in ["Cityscapes", "nuScenes", "KITTI", "KITScenes"]:
-        ds_rows = [r for r in per_scene if r["dataset"] == ds]
-        if ds_rows:
-            by_dataset[ds] = _agg(ds_rows)
-
-    overall = _agg(per_scene)
-    surveyed_rows = [r for r in per_scene if r["dataset"] in ("Cityscapes", "nuScenes", "KITTI")]
-    surveyed_summary = _agg(surveyed_rows)
-    render_gt_vs_pred_panel(vis_pairs)
     del calibrator
     gc.collect()
+    if dual_config is not None:
+        dual_calibrator = AutoCameraCalibrator(dual_config)
+        for sample, row in zip(samples, per_scene):
+            if row["status"] != "evaluated":
+                continue
+            print(f"[{sample.dataset}] {sample.scene_id} without AnyCalib", flush=True)
+            try:
+                image = cv2.imread(str(sample.image_path))
+                if image is None:
+                    raise ValueError(f"Could not decode image {sample.image_path.name}.")
+                seed_benchmark()
+                dual = dual_calibrator.calibrate(image, camera_model="pinhole", return_artifacts=False)
+            except (ValueError, RuntimeError, cv2.error) as exc:
+                row["geocalib_plus_moge"] = {"status": "inference_failed", "error": f"{type(exc).__name__}: {exc}"}
+                continue
+            row["geocalib_plus_moge"] = {
+                "status": "evaluated",
+                "metrics": compute_trajectory_metrics(sample.gt_calib, dual, sample.eval_trajectory_xy),
+            }
+        del dual_calibrator
+        gc.collect()
 
-    hw = get_hardware_specs()
-    import sys
+    hardware = get_hardware_specs()
+    if args.visualization is not None:
+        render_gt_vs_pred_panel(vis_pairs, args.visualization)
 
-    if "--reuse-latency" in sys.argv and OUT_JSON.exists():
-        prev = json.loads(OUT_JSON.read_text())
-        latency = prev.get("latency_profile") or profile_latency()
-    else:
-        print("\nProfiling runtime latency across presets...")
+    summary = _summarize_scenes(per_scene)
+    latency = None
+    latency_source = None
+    if args.reuse_latency and args.output.exists():
+        latency = json.loads(args.output.read_text()).get("latency_profile")
+        if latency is not None:
+            latency_source = "previous_report"
+    if not args.skip_latency and latency is None and summary["inference_failures"] < len(per_scene):
         latency = profile_latency()
+        latency_source = "current_run"
 
+    datasets = dict.fromkeys(row["dataset"] for row in per_scene)
     report = {
-        "hardware": hw,
+        "schema_version": 2,
+        "evaluation_type": "trajectory_projection_against_reference_calibration",
+        "reference_manifest": read_reference_manifest(),
+        "runtime": benchmark_runtime(config),
+        "ablation_config": asdict(dual_config) if dual_config is not None else None,
+        "hardware": hardware,
         "latency_profile": latency,
-        "surveyed_gt_3datasets_metrics": surveyed_summary,
-        "overall_metrics": overall,
-        "by_dataset": by_dataset,
+        "latency_source": latency_source,
+        "overall_metrics": summary,
+        "by_dataset": {
+            name: _summarize_scenes([row for row in per_scene if row["dataset"] == name])
+            for name in datasets
+        },
         "per_scene": per_scene,
     }
-    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
-    OUT_JSON.write_text(json.dumps(report, indent=2, ensure_ascii=False))
-    print("\n=== OVERALL BENCHMARK SUMMARY ===")
-    print(
-        json.dumps(
-            {
-                "surveyed_gt_3datasets": surveyed_summary,
-                "overall_all_4datasets": overall,
-                "by_dataset": by_dataset,
-                "latency": latency,
-            },
-            indent=2,
-        )
-    )
+    write_benchmark_report(args.output, report)
+    print(json.dumps(summary, indent=2))
+    print(f"Saved trajectory benchmark to {args.output}")
+    return int(summary["inference_failures"] == len(per_scene))
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

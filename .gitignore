@@ -1,6 +1,7 @@
 .venv/
 venv/
 third_party/
+benchmarks/results/
 __pycache__/
 *.py[cod]
 *$py.class

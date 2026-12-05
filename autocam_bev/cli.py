@@ -5,11 +5,13 @@ and held-out Center vs. Edge reprojection error evaluation.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 import time
 import cv2
 
+from .calibration.fusion import FoVFusionProfile
 from .calibrator import (
     AutoCameraCalibrator,
     CalibratorConfig,
@@ -138,14 +140,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--longitudinal-offset",
         type=float,
-        default=1.50,
-        help="Longitudinal distance (m) from trajectory origin (e.g. rear axle) to camera (+X_ego).",
+        help="Longitudinal distance (m) from trajectory origin to camera (+X_ego, default prior: 1.50 m).",
     )
     parser.add_argument(
         "--known-hfov",
         type=float,
         default=None,
         help="Optional prior horizontal FoV (deg) if camera lens spec is known.",
+    )
+    parser.add_argument(
+        "--fov-profile", type=Path,
+        help="Optional empirical FoV fusion profile for pinhole calibration.",
     )
     parser.add_argument(
         "--known-height",
@@ -246,6 +251,16 @@ def main(argv: list[str] | None = None) -> int:
 
     pp_xy = (float(args.optical_center[0]), float(args.optical_center[1])) if args.optical_center else None
     dist_tuple = tuple(float(x) for x in args.known_distortion) if args.known_distortion else None
+    profile = None
+    if args.fov_profile:
+        if args.camera_model != "pinhole":
+            parser.error("--fov-profile requires --camera-model pinhole.")
+        try:
+            raw_profile = json.loads(args.fov_profile.read_text(encoding="utf-8"))
+            profile = FoVFusionProfile.from_dict(raw_profile.get("profile", raw_profile))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            print(f"Error loading FoV profile: {exc}", file=sys.stderr)
+            return 1
 
     cfg = CalibratorConfig(
         camera_model=args.camera_model,
@@ -254,8 +269,8 @@ def main(argv: list[str] | None = None) -> int:
         use_anycalib=(args.speed_preset != "fast"),
         moge_infer_width=inf_w,
         moge_num_tokens=n_tok,
-        longitudinal_offset_m=args.longitudinal_offset,
         lane_width_scale_prior_m=args.lane_width_prior,
+        fov_fusion_profile=profile,
     )
     calibrator = AutoCameraCalibrator(cfg)
 

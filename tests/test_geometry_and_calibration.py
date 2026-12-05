@@ -132,6 +132,7 @@ def test_alpamayo_action_rollout_and_coord_conversion():
     assert np.allclose(loaded.xy[0], [20.0, -1.8])
 
 
+@pytest.mark.model_integration
 def test_end_to_end_auto_calibration_on_driving_sample():
     sample_path = Path(__file__).resolve().parents[1] / "samples" / "highway_dashcam.jpg"
     if not sample_path.exists():
@@ -159,6 +160,7 @@ def test_end_to_end_auto_calibration_on_driving_sample():
     assert bev.ndim == 3 and bev.shape[2] == 3
 
 
+@pytest.mark.model_integration
 def test_variable_frame_loader_and_multiframe_consensus(tmp_path: Path):
     import cv2
     from autocam_bev.calibrator import (
@@ -269,6 +271,7 @@ def test_ftheta_and_measured_optical_center_exact_inverse():
     assert np.allclose(xyz_rec[:, :2], xy_gt, atol=1e-4)
 
 
+@pytest.mark.model_integration
 def test_ftheta_multiframe_with_heldout_center_edge_report(tmp_path: Path):
     import cv2
     from autocam_bev.cli import main as cli_main
@@ -351,3 +354,43 @@ def test_ftheta_multiframe_with_heldout_center_edge_report(tmp_path: Path):
     assert gt_eval.center.mean_px is not None and gt_eval.edge.mean_px is not None
 
 
+
+
+@pytest.mark.parametrize("model", ["pinhole", "radial", "f_theta"])
+def test_projected_pixels_match_opencv_and_scale_invariance(model):
+    import cv2
+
+    rng = np.random.default_rng(701)
+    intr = CameraIntrinsics(
+        width=1280, height=720, fx=605.0, fy=616.0, cx=629.0, cy=348.0,
+        distortion_model=model, k1=-0.035, k2=0.002,
+    )
+    extr = CameraExtrinsics(
+        height_m=1.42, longitudinal_offset_m=1.25, lateral_offset_m=0.17,
+        pitch_down_deg=4.2, yaw_left_deg=-1.7, roll_deg=2.2,
+    )
+    calib = CalibrationResult(intr, extr)
+    rvec, _ = cv2.Rodrigues(extr.R_ego_to_cam)
+    points = rng.uniform([4.0, -4.0, -0.1], [38.0, 4.0, 0.8], (96, 3))
+    if model == "f_theta":
+        cv_uv, _ = cv2.fisheye.projectPoints(
+            points[:, None], rvec, extr.t_ego_to_cam, intr.K, np.array([intr.k1, intr.k2, 0.0, 0.0])
+        )
+    else:
+        coefficients = [intr.k1, intr.k2, 0.0, 0.0, 0.0] if model == "radial" else np.zeros(5)
+        cv_uv, _ = cv2.projectPoints(points, rvec, extr.t_ego_to_cam, intr.K, np.asarray(coefficients))
+    uv, _, valid = calib.project_ego_to_image(points)
+    assert valid.all()
+    np.testing.assert_allclose(uv, cv_uv.reshape(-1, 2), rtol=0, atol=1e-8)
+
+    scale = 2.5
+    scaled = CalibrationResult(intr, CameraExtrinsics(
+        height_m=extr.height_m * scale,
+        longitudinal_offset_m=extr.longitudinal_offset_m * scale,
+        lateral_offset_m=extr.lateral_offset_m * scale,
+        pitch_down_deg=extr.pitch_down_deg,
+        yaw_left_deg=extr.yaw_left_deg,
+        roll_deg=extr.roll_deg,
+    ))
+    scaled_uv, _, _ = scaled.project_ego_to_image(points * scale)
+    np.testing.assert_allclose(scaled_uv, uv, rtol=0, atol=1e-8)
