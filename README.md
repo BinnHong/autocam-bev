@@ -18,8 +18,8 @@
 | --- | --- |
 | v0.4 평가 프로토콜 | 기준 캘리브레이션과 유효 투영률을 기록합니다. 4개 데이터셋의 12개 장면에서 기준점 284개 중 282개를 투영했고, 장면별 평균 경로 재투영 오차의 평균은 43.12 px였습니다. [평가 프로토콜](benchmarks/PROTOCOL.md) |
 | v0.5 공동 최적화 | `autocam-bev-refine`으로 관측 가능성을 확인하고 피팅 공분산을 투영에 전달합니다. ACFR 고정 리그의 홀드아웃 8장에서 재투영 RMSE는 13.68 px에서 5.44 px로 줄었습니다. [실측 대응점 검증](docs/CALIBRATION.md#validate-joint-refinement-on-measured-camera-and-lidar-pairs) |
-| v0.6 광각 및 자세 추적 | 약 120°인 실제 영상 3개에서 자동 F-theta의 평균 시선 오차는 12.66–17.43°, 실측 광학 중심을 입력했을 때는 1.46–4.96°였습니다. LiDAR 비교에서 자세 필터는 두 주행 구간의 피치 오차를 줄였고, 롤 오차의 변화는 구간에 따라 달랐습니다. [광각 및 도로 자세 검증](docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose) |
-| v1.0 Alpamayo 연동 | NIM 요청 생성, 응답 처리, BEV 오버레이, 실측 경로 채점을 구현했습니다. 모의 서버와 주행 기록으로 검증했으며, 실제 모델 추론과 성능 평가는 접근 가능한 NIM 서버가 필요합니다. [Alpamayo 연동과 검증](docs/CALIBRATION.md#load-an-alpamayo-nim-trajectory-response) |
+| v0.6 광각 및 자세 추적 | F-theta 렌즈의 시선각 오차를 비교하고, 카메라와 LiDAR를 시각 정렬해 도로 기준 자세를 평가하는 도구를 구현했습니다. [광각 및 도로 자세 평가 방법](docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose) |
+| v1.0 Alpamayo 연동 | NIM 요청 생성, 응답 처리, BEV 오버레이, 실측 경로 채점을 구현했습니다. 모의 서버로 연동 흐름을 검증했으며, 실제 모델 추론과 성능 평가에는 접근 가능한 NIM 서버가 필요합니다. [Alpamayo 연동과 검증](docs/CALIBRATION.md#load-an-alpamayo-nim-trajectory-response) |
 
 `autocam_bev.calibrator`가 공개 Python 진입점을 제공하며, 모델 추론, 기하 추정, 단일·다중 프레임 처리와 최적화는 `autocam_bev/calibration/`에서 담당합니다. [설치 및 실행](#6-로컬-pc-설치-및-빠른-실행-방법)
 

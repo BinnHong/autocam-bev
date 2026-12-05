@@ -113,7 +113,7 @@
 ### 4.4 실측 캘리브레이션 및 궤적 평가 데이터
 
 - **ACFR VLP-16**의 카메라·LiDAR 체커보드 기록은 Tsai 등의 *Optimising the Selection of Samples for Robust Lidar Camera Calibration* (ITSC 2021)에 근거합니다. 재현에 사용한 리비전을 고정했습니다. [ACFR 데이터](https://github.com/acfr/cam_lidar_calibration/tree/ecda574ed902913fbc2ae50f92ad3356f318431c/data/vlp)
-- **NCF**의 원본 카메라 영상, 렌즈 보정값, LiDAR 및 자차 자세 기록은 광각·도로 자세·궤적 평가에 사용됩니다. 데이터와 영상은 해당 데이터셋 카드의 조건에 따라 로컬에서 준비합니다. [NCF 데이터셋 카드](https://huggingface.co/datasets/JocelynW/NCF)
+- **NCF**는 NVIDIA PhysicalAI-Autonomous-Vehicles에서 파생된 데이터입니다. 실제 캡처와 산출물에는 적용되는 데이터셋 약관을 따릅니다. NVIDIA 공개 약관 §3은 관련 벤치마크 결과와 성능 데이터를 기밀 범위에 포함합니다. [NVIDIA 데이터셋 약관](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles/blob/main/README.md#nvidia-autonomous-vehicle-dataset-license-agreement) · [NCF 데이터셋 카드](https://huggingface.co/datasets/JocelynW/NCF)
 
 ---
 

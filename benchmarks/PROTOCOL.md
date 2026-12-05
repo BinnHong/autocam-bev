@@ -18,11 +18,11 @@ The v0.4 reference run covered 12 scenes across the four datasets. Of 284 eligib
 
 Both accuracy scripts reset the Python, NumPy, OpenCV and PyTorch random seeds before each inference. Reports record the seed, thread counts, model checkout revisions, package versions and hashes of locally cached checkpoints. Compare scores with the same dependencies, device and thread settings.
 
-The native NCF evaluation measures camera ray agreement and time-aligned LiDAR road attitude in a physical wide-angle rig. The calibration guide describes the local capture inputs, pilot results and repeatable commands. [Native wide-angle and road evaluation](../docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose)
+The native wide-angle evaluation measures camera ray agreement and time-aligned LiDAR road attitude. Use the calibration guide to choose references and check publication permissions for your captures and outputs. [Native wide-angle and road evaluation](../docs/CALIBRATION.md#validate-a-physical-wide-angle-camera-and-road-pose)
 
 The ACFR evaluation uses separate board placements to initialize, refine and score one camera–LiDAR rig. It pairs pixels detected in the original images with published LiDAR board centres. [Measured-correspondence validation](../docs/CALIBRATION.md#validate-joint-refinement-on-measured-camera-and-lidar-pairs)
 
-The NCF trajectory replay measures position and heading errors against recorded future ego poses at the same timestamps as the forecast. It accepts a saved Alpamayo response and can run a constant-velocity baseline. [Future-motion scoring](../docs/CALIBRATION.md#score-an-alpamayo-response-against-recorded-future-motion)
+Trajectory scoring measures position and heading errors against recorded future ego poses at the forecast timestamps. [Future-motion scoring](../docs/CALIBRATION.md#score-an-alpamayo-response-against-recorded-future-motion)
 
 ## References and comparisons
 

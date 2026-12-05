@@ -107,69 +107,9 @@ The tracker applies a time-based filter, uses fit quality and angular changes to
 
 ## Validate a physical wide-angle camera and road pose
 
-The NCF benchmark accepts a local capture directory containing the unrectified video, native lens metadata, and camera timestamps. The road case also reads the ego poses, LiDAR timestamps and the selected LiDAR sweeps. Keep the original capture files in local storage under their dataset terms. The report stores a hash for every input used by the selected case. [NCF capture source](https://huggingface.co/datasets/JocelynW/NCF) · [NVIDIA FTheta model](https://docs.nvidia.com/nurec/ncore/reference/apis/data.v3.html)
+Evaluate the estimated lens on native images using an independently measured pixel-to-ray mapping. Compare variants on the same valid image region and report ray coverage alongside angular errors. For road attitude, align the LiDAR sweep with the camera exposure using recorded ego poses. Fit the LiDAR road plane independently, then compare per-frame camera estimates, tracked attitude and the fixed mounting estimate on the same frame pairs.
 
-After `bash setup_env.sh`, install the optional Parquet reader with `uv pip install --python .venv/bin/python pyarrow==26.0.1` or `.venv/bin/pip install pyarrow==26.0.1`. These commands reproduce the two pilot cases with locally available model weights and NCF files.
-
-```sh
-export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
-revision=59fe7cebb007af9f1ad315270846e1ce3c8dc2bd
-clip_dir=/path/to/clips/NCF-01__e9d14055
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clip_dir" \
-  --source-revision "$revision" --case optics --sweeps 10 30 \
-  --output benchmarks/results/ncf_native_optics.json
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clip_dir" \
-  --source-revision "$revision" --case road --sweeps 50 51 52 53 54 55 56 57 \
-  --output benchmarks/results/ncf_road_pose.json
-```
-
-The optics case compared 14,400 native pixels with the incidence rays from the published pixel-distance polynomial. The reference horizontal FoV was 119.68°. Pinhole and F-theta with automatic calibration had mean ray errors of 19.43° and 17.43°. F-theta with the measured optical centre and automatically estimated FoV had a 4.96° mean ray error and estimated 103.88° horizontal FoV.
-
-The road case used the published optics as a prior to estimate per-frame camera road normals. The LiDAR reference fits a plane independently in a forward road region after aligning each sweep centre with the camera exposure time using interpolated ego poses. The exposure and sweep times were 12.8–13.2 ms apart, and the LiDAR planes had 1.55–1.70 cm inlier RMSE. On the same eight camera and LiDAR pairs, raw pitch/roll MAE was 0.69°/0.72°, filtered MAE was 0.33°/0.89°, and the fixed mounting MAE was 0.40°/1.15°. The temporal filter reduced pitch error and increased roll error relative to the raw observations. This pilot covers one rig, and the LiDAR road comparison spans 0.7 seconds. The reference uses one pose per LiDAR sweep and one per image, so point-level LiDAR deskew and rolling-shutter correction are outside this comparison. Both cases returned identical scores on repeat runs in the same environment.
-
-### Check larger attitude changes and more native clips
-
-Select two disjoint 16-frame windows from NCF-01 using recorded rig attitudes before running camera inference or fitting any LiDAR planes. Exclude the original pilot frames, select the greatest pitch excursion first, and then select the greatest roll excursion from the remaining windows. The selected sweeps are 100–115 for pitch and 65–80 for roll. The recorded rig angles used for selection are world-relative. The evaluation still scores road-relative angles against LiDAR.
-
-```bash
-.venv/bin/python -m benchmarks.select_ncf_motion --clip-dir "$clip_dir" \
-  --exclude-sweeps 50 51 52 53 54 55 56 57 --output benchmarks/results/ncf_motion_windows.json
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clip_dir" \
-  --source-revision "$revision" --case road --sweeps $(seq 100 115) \
-  --output benchmarks/results/ncf_pitch_window.json
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clip_dir" \
-  --source-revision "$revision" --case road --sweeps $(seq 65 80) \
-  --output benchmarks/results/ncf_roll_window.json
-```
-
-Each additional window spans 1.5 seconds. All 32 frames had camera observations and LiDAR fits, and the tracker accepted all observations with its default thresholds. The LiDAR pitch and roll ranges reached 2.03° and 3.97° in the corresponding selected windows. Errors are pitch / roll mean absolute error in degrees on paired frames.
-
-| NCF-01 window | Raw camera plane | Tracked camera plane | Fixed mounting |
-| --- | ---: | ---: | ---: |
-| Larger pitch, sweeps 100–115 | 0.78 / 1.00 | 0.63 / 0.59 | 0.79 / 0.48 |
-| Larger roll, sweeps 65–80 | 0.88 / 0.55 | 0.78 / 0.74 | 0.40 / 1.48 |
-
-Filtering reduced pitch error against raw observations in both windows. It reduced roll error in the pitch-selected window and increased it in the roll-selected window. GeoCalib emitted one maximum-iterations warning in the pitch-selected run, which still produced 16 paired road planes. These windows extend the observed motion range within the same capture and still use the published lens calibration as a prior.
-
-For the additional optics checks, use the captures at the low and high ends of the published `camera_front_wide_120fov` horizontal FoV range in this dataset revision, choosing the lower clip ID for identical references. Keep the original sweep IDs and model settings for all three clips.
-
-```bash
-clips_dir=$(dirname "$clip_dir")
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clips_dir/NCF-02__02805273" \
-  --source-revision "$revision" --case optics --sweeps 10 30 \
-  --output benchmarks/results/ncf_02_optics.json
-.venv/bin/python -m benchmarks.evaluate_ncf --clip-dir "$clips_dir/NCF-07__03d21f72" \
-  --source-revision "$revision" --case optics --sweeps 10 30 \
-  --output benchmarks/results/ncf_07_optics.json
-```
-
-| Native clip | Reference horizontal FoV | Pinhole ray error | Automatic F-theta ray error | F-theta ray error with measured centre |
-| --- | ---: | ---: | ---: | ---: |
-| NCF-01 | 119.68° | 19.43° | 17.43° | 4.96° |
-| NCF-02 | 119.14° | 16.16° | 13.51° | 1.46° |
-| NCF-07 | 120.05° | 16.59° | 12.66° | 1.90° |
-
-Each optics cell is a mean angular error over 14,400 reference rays. The measured-centre runs still estimated FoV from the images and returned 103.88°, 114.32° and 113.87° respectively. The motion-window selection and NCF-07 optics report were each byte-identical across two runs in the same environment. The three captures cover the NCF front-wide camera family around 120°. Other lens types, orientations and road conditions need their own validation.
+Use captures you are authorized to evaluate. Publish input files, calibration metadata, overlays and scores only if the applicable terms permit release. NVIDIA's dataset agreement includes related benchmark results and performance data in its confidentiality terms. [NVIDIA dataset agreement, §3](https://huggingface.co/datasets/nvidia/PhysicalAI-Autonomous-Vehicles/blob/main/README.md#nvidia-autonomous-vehicle-dataset-license-agreement)
 
 ## Load an Alpamayo NIM trajectory response
 
@@ -198,14 +138,6 @@ Place the frames approximately 0.1 s apart and end at the prediction time. The d
 autocam-bev-prepare-nim --capture capture.json --output request.json
 ```
 
-The local NCF replay exercises request preparation on four native 1920×1080 front-wide frames from sweeps 77–80. It checks that the request preserves the extracted JPEG bytes and compares all 16 transformed poses with homogeneous matrix composition. Camera timestamps matched the expected frame slots within 8 µs. Two runs produced identical reports and request hashes. The benchmark keeps the numeric verification report by default. Use `--request-output` to save the request locally.
-
-```sh
-.venv/bin/python -m benchmarks.verify_nim_capture --clip-dir "$clip_dir" \
-  --source-revision "$revision" --sweeps 77 78 79 80 \
-  --output benchmarks/results/ncf_alpamayo_input.json
-```
-
 ### Submit a prepared request to NIM
 
 Use the local request or a canonical request created with NVIDIA's payload builder. The image used for the overlay and its calibration must share the prediction time and ego origin. [NVIDIA quickstart](https://docs.nvidia.com/nim/alpamayo/quickstart-guide#run-an-http-trajectory-request)
@@ -228,18 +160,3 @@ The report gives each candidate's mean planar displacement error (ADE), final pl
 autocam-bev-evaluate-nim --response alpamayo-response.json \
   --reference measured-future.json --output trajectory-scores.json
 ```
-
-The NCF replay can export a matched request and reference for sweep 80. The first command below prepares the camera frames and ego history. The second writes the reference and scores a baseline with velocity estimated from the two past samples at −0.6 s and −0.1 s and heading held at its prediction-time value.
-
-```sh
-.venv/bin/python -m benchmarks.verify_nim_capture --clip-dir "$clip_dir" \
-  --source-revision "$revision" --sweeps 77 78 79 80 \
-  --output benchmarks/results/ncf_alpamayo_input.json \
-  --request-output benchmarks/results/ncf_alpamayo_request.json
-.venv/bin/python -m benchmarks.evaluate_ncf_trajectory --clip-dir "$clip_dir" \
-  --source-revision "$revision" --sweeps 80 \
-  --reference-output benchmarks/results/ncf_measured_future.json \
-  --output benchmarks/results/ncf_trajectory_sweep80_baseline.json
-```
-
-To reproduce the three-start baseline, run `benchmarks.evaluate_ncf_trajectory` with `--sweeps 30 80 120` and omit `--reference-output`. Across the three query times in this clip, the baseline ADE was 12.95–16.05 m and the FDE was 33.79–34.79 m over 6.4 seconds. These scores use recorded future motions from one clip. The live model can be scored against the same reference after its response is available.
